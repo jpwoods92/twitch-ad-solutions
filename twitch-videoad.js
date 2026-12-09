@@ -1,7 +1,6 @@
 /// twitch-videoad.js
 (function() {
     'use strict';
-
     const GUARD_KEY = Symbol.for('twitch.videoad.strip.v1');
     if (window[GUARD_KEY]) {
         return;
@@ -16,7 +15,6 @@
     } catch (_) {
         window[GUARD_KEY] = true;
     }
-
     const CONFIG = {
         backupPlayerTypes: [
             'popout',
@@ -43,7 +41,6 @@
         maxCachedVariantUrls: 256,
         debug: false
     };
-
     const rawArgs = ['{{1}}', '{{2}}', '{{3}}'];
     for (let i = 0; i < rawArgs.length; i++) {
         const arg = String(rawArgs[i] || '').trim().toLowerCase();
@@ -58,9 +55,7 @@
             CONFIG.useBackupStreams = false;
         }
     }
-
     const MSG_TAG = '__twitchAdStrip';
-
     function createAdStripEngine(config, initialHeaders, realFetch, onStatus) {
         const streamInfos = new Map();
         const streamInfosByUrl = new Map();
@@ -68,7 +63,6 @@
             { 'client-id': config.defaultClientId },
             initialHeaders || {}
         );
-
         const PLAYBACK_ACCESS_TOKEN_QUERY = [
             'query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) {',
             '  streamPlaybackAccessToken(channelName: $login, params: {platform: "web", playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isLive) {',
@@ -83,7 +77,6 @@
             '  }',
             '}'
         ].join('\n');
-
         const PLAYBACK_ACCESS_TOKEN_MOBILE_QUERY = [
             'query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) {',
             '  streamPlaybackAccessToken(channelName: $login, params: {platform: "mobile_web", playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isLive) {',
@@ -98,7 +91,6 @@
             '  }',
             '}'
         ].join('\n');
-
         function logDebug() {
             if (!config.debug) {
                 return;
@@ -111,7 +103,6 @@
                 console.log.apply(console, args);
             } catch (_) {}
         }
-
         function emitStatus(status) {
             if (typeof onStatus !== 'function') {
                 return;
@@ -120,7 +111,6 @@
                 onStatus(status);
             } catch (_) {}
         }
-
         function updateHeaders(nextHeaders) {
             if (!nextHeaders || typeof nextHeaders !== 'object') {
                 return;
@@ -140,7 +130,6 @@
                 }
             }
         }
-
         function setBoundedMap(map, key, value, maxSize) {
             if (map.has(key)) {
                 map.delete(key);
@@ -154,7 +143,6 @@
                 map.delete(oldestKey);
             }
         }
-
         function parseAttributes(str) {
             const attrs = Object.create(null);
             if (!str) {
@@ -169,7 +157,6 @@
             }
             return attrs;
         }
-
         function getCodecFamily(codecs) {
             const lower = String(codecs || '').toLowerCase();
             if (lower.includes('av01')) {
@@ -183,7 +170,6 @@
             }
             return '';
         }
-
         function resolveUrl(rawUri, baseUrl) {
             if (!rawUri) {
                 return rawUri;
@@ -194,12 +180,10 @@
                 return rawUri;
             }
         }
-
         function parseMasterM3U8(text, baseUrl) {
             const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
             const videoGroupNames = Object.create(null);
             const variants = [];
-
             for (let i = 0; i < lines.length; i++) {
                 const line = lines[i].trim();
                 if (line.startsWith('#EXT-X-MEDIA:')) {
@@ -209,7 +193,6 @@
                     }
                 }
             }
-
             for (let i = 0; i < lines.length; i++) {
                 const line = lines[i].trim();
                 if (!line.startsWith('#EXT-X-STREAM-INF:')) {
@@ -231,7 +214,6 @@
                 if (!uriLine) {
                     continue;
                 }
-
                 const resolution = attrs.RESOLUTION || '';
                 let width = 0;
                 let height = 0;
@@ -252,7 +234,6 @@
                     video === 'audio_only' ||
                     name.toLowerCase() === 'audio only' ||
                     (!resolution && !codecFamily);
-
                 variants.push({
                     url: resolveUrl(uriLine, baseUrl),
                     resolution: resolution,
@@ -267,10 +248,8 @@
                     isAudioOnly: isAudioOnly
                 });
             }
-
             return variants;
         }
-
         function formatVariantLabel(variant) {
             if (!variant) {
                 return '';
@@ -284,22 +263,18 @@
             }
             return variant.name || '';
         }
-
         function selectMatchingVariant(variants, targetVariant, allowCodecMismatch) {
             if (!variants || variants.length === 0) {
                 return null;
             }
-
             if (targetVariant && targetVariant.isAudioOnly) {
                 const audioOnly = variants.find(function(v) { return v.isAudioOnly; });
                 return audioOnly ? { variant: audioOnly, codecMismatch: false } : null;
             }
-
             const nonAudio = variants.filter(function(v) { return !v.isAudioOnly; });
             if (nonAudio.length === 0) {
                 return null;
             }
-
             if (!targetVariant) {
                 const avcList = nonAudio.filter(function(v) { return v.codecFamily === 'avc'; });
                 const pool = avcList.length > 0 ? avcList : nonAudio;
@@ -310,7 +285,6 @@
                 });
                 return { variant: sorted[0], codecMismatch: false };
             }
-
             let pool = nonAudio;
             let codecMismatch = false;
             if (targetVariant.codecFamily) {
@@ -325,7 +299,6 @@
                     codecMismatch = true;
                 }
             }
-
             let candidates = pool;
             const targetH = targetVariant.height || 0;
             if (targetH > 0) {
@@ -349,7 +322,6 @@
                     }
                 }
             }
-
             const targetFps = targetVariant.frameRate || 0;
             if (candidates.length > 1 && targetFps > 0) {
                 const fpsLe = candidates.filter(function(v) {
@@ -365,17 +337,14 @@
                     return Math.abs((v.frameRate || 0) - targetFps) <= bestDiff + 0.01;
                 });
             }
-
             if (candidates.length > 1) {
                 const targetBw = targetVariant.bandwidth || 0;
                 candidates = candidates.slice().sort(function(a, b) {
                     return Math.abs(a.bandwidth - targetBw) - Math.abs(b.bandwidth - targetBw);
                 });
             }
-
             return { variant: candidates[0], codecMismatch: codecMismatch };
         }
-
         function isAdDateRangeLine(line) {
             if (!line.startsWith('#EXT-X-DATERANGE:')) {
                 return false;
@@ -403,7 +372,6 @@
             }
             return false;
         }
-
         function parseAdDateRanges(lines) {
             const ranges = [];
             for (let i = 0; i < lines.length; i++) {
@@ -430,7 +398,6 @@
             }
             return ranges;
         }
-
         function isAdCueTag(line) {
             return (
                 line.startsWith('#EXT-X-SCTE35-OUT') ||
@@ -439,7 +406,6 @@
                 line.startsWith('#EXT-X-TWITCH-AD')
             );
         }
-
         function isAdUrl(uri) {
             if (!uri) {
                 return false;
@@ -454,7 +420,6 @@
                 /[?&]ad_id=/.test(lower)
             );
         }
-
         function isAdExtInfTitle(title, hasAdContext) {
             const trimmed = String(title || '').trim();
             if (!trimmed) {
@@ -472,7 +437,6 @@
             }
             return false;
         }
-
         function isTimestampInAdRanges(ms, ranges) {
             if (Number.isNaN(ms) || !ranges || ranges.length === 0) {
                 return false;
@@ -484,7 +448,6 @@
             }
             return false;
         }
-
         function extractRollType(lines) {
             for (let i = 0; i < lines.length; i++) {
                 const line = lines[i].trim();
@@ -499,17 +462,14 @@
             }
             return null;
         }
-
         function parseMediaM3U8(text) {
             const normalized = String(text || '').replace(/\r\n/g, '\n');
             const rawLines = normalized.split('\n');
             const adRanges = parseAdDateRanges(rawLines);
             const rollType = extractRollType(rawLines);
-
             const headerLines = [];
             const segments = [];
             const trailingLines = [];
-
             let seenFirstSegmentBoundary = false;
             let hadAdTags = adRanges.length > 0 || rollType !== null;
             let isVod = false;
@@ -521,7 +481,6 @@
             let currentPdtMs = NaN;
             let currentDiscontinuity = false;
             let sawSegmentTagOrUri = false;
-
             for (let i = 0; i < rawLines.length; i++) {
                 const line = rawLines[i].trim();
                 if (!line) {
@@ -546,7 +505,6 @@
                     trailingLines.push({ line: line, isAdTag: false, kind: 'preload' });
                     continue;
                 }
-
                 if (isAdDateRangeLine(line)) {
                     hadAdTags = true;
                     if (!seenFirstSegmentBoundary) {
@@ -556,7 +514,6 @@
                     }
                     continue;
                 }
-
                 if (isAdCueTag(line)) {
                     hadAdTags = true;
                     if (
@@ -574,7 +531,6 @@
                     }
                     continue;
                 }
-
                 const isHeaderOnlyTag =
                     line === '#EXTM3U' ||
                     line.startsWith('#EXT-X-VERSION:') ||
@@ -587,15 +543,12 @@
                     line.startsWith('#EXT-X-PART-INF:') ||
                     line.startsWith('#EXT-X-PLAYLIST-TYPE:') ||
                     (line.startsWith('#EXT-X-DATERANGE:') && !seenFirstSegmentBoundary);
-
                 if (isHeaderOnlyTag && !sawSegmentTagOrUri) {
                     headerLines.push({ line: line, isAdTag: false });
                     continue;
                 }
-
                 seenFirstSegmentBoundary = true;
                 sawSegmentTagOrUri = true;
-
                 if (line.startsWith('#')) {
                     let kind = 'tag';
                     let partUri = '';
@@ -630,7 +583,6 @@
                     });
                     continue;
                 }
-
                 const titleTrimmed = String(currentTitle || '').trim();
                 const isExplicitLive = titleTrimmed.toLowerCase() === 'live';
                 const inAdRange = isTimestampInAdRanges(currentPdtMs, adRanges);
@@ -640,7 +592,6 @@
                     isAdExtInfTitle(currentTitle, hasAdContext) ||
                     (inCueOut && !isExplicitLive) ||
                     (inAdRange && !isExplicitLive);
-
                 segments.push({
                     tags: pendingTags,
                     uri: line,
@@ -652,17 +603,14 @@
                     inCueOut: inCueOut,
                     isAd: isAd
                 });
-
                 pendingTags = [];
                 currentTitle = '';
                 currentPdtMs = NaN;
                 currentDiscontinuity = false;
             }
-
             for (let i = 0; i < pendingTags.length; i++) {
                 trailingLines.push(pendingTags[i]);
             }
-
             let liveSegmentCount = 0;
             let adSegmentCount = 0;
             for (let i = 0; i < segments.length; i++) {
@@ -672,7 +620,6 @@
                     liveSegmentCount++;
                 }
             }
-
             return {
                 headerLines: headerLines,
                 segments: segments,
@@ -686,13 +633,11 @@
                 rollType: rollType
             };
         }
-
         function detectAds(text, parsed, hasSeenCleanLive) {
             const p = parsed || parseMediaM3U8(text);
             const isMidroll =
                 p.rollType === 'MIDROLL' ||
                 (p.adSegmentCount > 0 && (p.hasLiveSegments || Boolean(hasSeenCleanLive)));
-
             return {
                 hasAdTags: p.hadAdTags,
                 hasAdSegments: p.adSegmentCount > 0,
@@ -703,14 +648,12 @@
                 isVod: p.isVod
             };
         }
-
         function resolvePlaylistUrls(text, baseUrl) {
             if (!text || !baseUrl) {
                 return text;
             }
             const lines = String(text).replace(/\r\n/g, '\n').split('\n');
             const out = new Array(lines.length);
-
             for (let i = 0; i < lines.length; i++) {
                 const raw = lines[i];
                 const line = raw.trim();
@@ -739,15 +682,12 @@
                 }
                 out[i] = resolveUrl(line, baseUrl);
             }
-
             return out.join('\n');
         }
-
         function stripAdsFromM3U8(text) {
             const parsed = parseMediaM3U8(text);
             const segments = parsed.segments;
             const totalSegs = segments.length;
-
             let firstLiveIdx = -1;
             for (let i = 0; i < totalSegs; i++) {
                 if (!segments[i].isAd) {
@@ -755,7 +695,6 @@
                     break;
                 }
             }
-
             const leadingStrippedCount = firstLiveIdx === -1 ? totalSegs : firstLiveIdx;
             let leadingStrippedDiscontinuities = 0;
             for (let i = 0; i < leadingStrippedCount; i++) {
@@ -766,7 +705,6 @@
                     }
                 }
             }
-
             const out = [];
             let hasDiscontinuitySequenceHeader = false;
             for (let i = 0; i < parsed.headerLines.length; i++) {
@@ -789,7 +727,6 @@
                 const insertIdx = out.length > 0 && out[0] === '#EXTM3U' ? 1 : 0;
                 out.splice(insertIdx, 0, '#EXT-X-DISCONTINUITY-SEQUENCE:' + leadingStrippedDiscontinuities);
             }
-
             let strippedCount = 0;
             let keptCount = 0;
             let seenLive = false;
@@ -797,7 +734,6 @@
             let lastLiveMapTag = null;
             let currentEmittedMapTag = null;
             let adOverwroteMap = false;
-
             for (let i = 0; i < totalSegs; i++) {
                 const seg = segments[i];
                 if (seg.isAd) {
@@ -812,11 +748,9 @@
                     }
                     continue;
                 }
-
                 const segLines = [];
                 let segHasDiscontinuity = false;
                 let segHasMap = false;
-
                 for (let t = 0; t < seg.tags.length; t++) {
                     const tag = seg.tags[t];
                     if (tag.isAdTag) {
@@ -835,7 +769,6 @@
                     }
                     segLines.push(tag.line);
                 }
-
                 let emittedDiscontinuityForSeg = false;
                 if (gapAfterLive) {
                     const lastOutLine = out.length > 0 ? out[out.length - 1] : '';
@@ -850,11 +783,9 @@
                     gapAfterLive = false;
                     adOverwroteMap = false;
                 }
-
                 if (seg.mapTag && !segHasMap && currentEmittedMapTag === null) {
                     lastLiveMapTag = seg.mapTag;
                 }
-
                 for (let s = 0; s < segLines.length; s++) {
                     if (segLines[s] === '#EXT-X-DISCONTINUITY') {
                         if (
@@ -870,7 +801,6 @@
                 seenLive = true;
                 keptCount++;
             }
-
             const lastOriginalWasAd = totalSegs > 0 && segments[totalSegs - 1].isAd;
             for (let i = 0; i < parsed.trailingLines.length; i++) {
                 const tr = parsed.trailingLines[i];
@@ -894,7 +824,6 @@
                 }
                 out.push(tr.line);
             }
-
             return {
                 text: out.join('\n') + '\n',
                 strippedCount: strippedCount,
@@ -902,7 +831,6 @@
                 hadAdTags: parsed.hadAdTags
             };
         }
-
         function fetchWithTimeout(url, options, timeoutMs) {
             if (typeof AbortController !== 'function') {
                 return realFetch(url, options);
@@ -918,7 +846,6 @@
                 clearTimeout(timer);
             });
         }
-
         function buildGqlHeaders(includeIntegrity) {
             const headers = {
                 'Accept': '*/*',
@@ -942,7 +869,6 @@
             }
             return headers;
         }
-
         async function fetchPlaybackAccessToken(channelName, playerType) {
             const query = playerType === 'mobile_web'
                 ? PLAYBACK_ACCESS_TOKEN_MOBILE_QUERY
@@ -958,7 +884,6 @@
                     playerType: playerType
                 }
             });
-
             let res = await fetchWithTimeout(
                 'https://gql.twitch.tv/gql',
                 {
@@ -969,7 +894,6 @@
                 },
                 config.backupRequestTimeoutMs
             );
-
             if (
                 (res.status === 400 || res.status === 403) &&
                 config.forwardClientIntegrity &&
@@ -986,7 +910,6 @@
                     config.backupRequestTimeoutMs
                 );
             }
-
             if (!res.ok) {
                 return null;
             }
@@ -997,7 +920,6 @@
             }
             return token;
         }
-
         async function fetchBackupMaster(channelName, playerType, accessToken, baseUsherParams) {
             const url = new URL(
                 'https://usher.ttvnw.net/api/channel/hls/' + encodeURIComponent(channelName) + '.m3u8'
@@ -1030,7 +952,6 @@
             url.searchParams.set('player_type', playerType);
             url.searchParams.set('sig', accessToken.signature);
             url.searchParams.set('token', accessToken.value);
-
             const res = await fetchWithTimeout(
                 url.href,
                 { credentials: 'omit' },
@@ -1046,7 +967,6 @@
             }
             return { masterUrl: url.href, variants: variants };
         }
-
         async function fetchCleanMediaFromBackup(backupEntry, targetVariant) {
             const match = selectMatchingVariant(
                 backupEntry.variants,
@@ -1078,7 +998,6 @@
                 codecMismatch: match.codecMismatch
             };
         }
-
         async function getCleanBackupPlaylist(info, targetVariant) {
             if (!info || !info.channelName || info.isVod) {
                 return null;
@@ -1093,11 +1012,9 @@
                 } catch (_) {}
                 info.activeBackup = null;
             }
-
             if (now < info.nextBackupSearchAt) {
                 return null;
             }
-
             if (info.backupSearchPromise) {
                 const sharedBackup = await info.backupSearchPromise;
                 if (!sharedBackup || !sharedBackup.candidate) {
@@ -1105,7 +1022,6 @@
                 }
                 return fetchCleanMediaFromBackup(sharedBackup.candidate, targetVariant);
             }
-
             const order = [];
             if (info.lastWorkingPlayerType) {
                 order.push(info.lastWorkingPlayerType);
@@ -1116,7 +1032,6 @@
                     order.push(pt);
                 }
             }
-
             info.backupSearchPromise = (async function() {
                 for (let i = 0; i < order.length; i++) {
                     const playerType = order[i];
@@ -1154,7 +1069,6 @@
                 info.nextBackupSearchAt = Date.now() + config.backupRetryCooldownMs;
                 return null;
             })();
-
             try {
                 const found = await info.backupSearchPromise;
                 if (!found) {
@@ -1168,7 +1082,6 @@
                 info.backupSearchPromise = null;
             }
         }
-
         function buildModifiedResponse(originalResponse, url, newText) {
             const headers = new Headers();
             if (originalResponse && originalResponse.headers && typeof originalResponse.headers.forEach === 'function') {
@@ -1195,7 +1108,6 @@
             } catch (_) {}
             return modified;
         }
-
         function extractRequestUrl(input) {
             if (typeof input === 'string') {
                 return input;
@@ -1208,7 +1120,6 @@
             }
             return '';
         }
-
         function parseUsherUrl(urlStr) {
             try {
                 const u = new URL(urlStr);
@@ -1234,7 +1145,6 @@
             } catch (_) {}
             return null;
         }
-
         function isMediaPlaylistUrl(urlStr) {
             try {
                 const u = new URL(urlStr);
@@ -1254,11 +1164,9 @@
                 return false;
             }
         }
-
         async function handleFetch(input, init) {
             const urlStr = extractRequestUrl(input);
             const usherMeta = parseUsherUrl(urlStr);
-
             if (usherMeta) {
                 const response = await realFetch(input, init);
                 if (!response || !response.ok) {
@@ -1299,7 +1207,6 @@
                 }
                 return response;
             }
-
             if (isMediaPlaylistUrl(urlStr)) {
                 const response = await realFetch(input, init);
                 if (!response || !response.ok) {
@@ -1312,7 +1219,6 @@
                     const targetVariant = entry ? entry.variant : null;
                     const parsed = parseMediaM3U8(rawText);
                     const detection = detectAds(rawText, parsed, info ? info.hasSeenCleanLive : false);
-
                     if (!detection.hasAdSegments && !detection.hasAdTags) {
                         if (info) {
                             if (detection.hasLiveSegments) {
@@ -1335,7 +1241,6 @@
                         }
                         return response;
                     }
-
                     if (!detection.hasAdSegments && detection.hasAdTags) {
                         const strippedTagsOnly = stripAdsFromM3U8(rawText);
                         if (info && info.inAdBreak) {
@@ -1354,12 +1259,10 @@
                         }
                         return buildModifiedResponse(response, urlStr, strippedTagsOnly.text);
                     }
-
                     if (info) {
                         info.inAdBreak = true;
                         info.cleanPollStreak = 0;
                     }
-
                     if (config.useBackupStreams && info && !info.isVod) {
                         const backup = await getCleanBackupPlaylist(info, targetVariant);
                         if (backup) {
@@ -1374,7 +1277,6 @@
                             return buildModifiedResponse(response, urlStr, backup.text);
                         }
                     }
-
                     const stripped = stripAdsFromM3U8(rawText);
                     emitStatus({
                         state: 'stripping',
@@ -1389,10 +1291,8 @@
                     return response;
                 }
             }
-
             return realFetch(input, init);
         }
-
         return {
             handleFetch: handleFetch,
             updateHeaders: updateHeaders,
@@ -1404,24 +1304,20 @@
             resolvePlaylistUrls: resolvePlaylistUrls
         };
     }
-
     function workerBootstrap(msgTag, config, initialHeaders, engineFactory) {
         const nativePostMessage = self.postMessage.bind(self);
         const nativeFetch = self.fetch.bind(self);
         const nativeAddEventListener = self.addEventListener.bind(self);
         const nativeRemoveEventListener = self.removeEventListener.bind(self);
-
         const engine = engineFactory(config, initialHeaders, nativeFetch, function(status) {
             nativePostMessage(Object.assign({}, status, {
                 [msgTag]: true,
                 type: 'STATUS'
             }));
         });
-
         self.fetch = function(input, init) {
             return engine.handleFetch(input, init);
         };
-
         const wrappedListeners = new WeakMap();
         self.addEventListener = function(type, listener, options) {
             if (type === 'message' && (typeof listener === 'function' || (listener && typeof listener.handleEvent === 'function'))) {
@@ -1442,14 +1338,12 @@
             }
             return nativeAddEventListener(type, listener, options);
         };
-
         self.removeEventListener = function(type, listener, options) {
             if (type === 'message' && listener && wrappedListeners.has(listener)) {
                 return nativeRemoveEventListener(type, wrappedListeners.get(listener), options);
             }
             return nativeRemoveEventListener(type, listener, options);
         };
-
         nativeAddEventListener('message', function(event) {
             const data = event && event.data;
             if (!data || data[msgTag] !== true) {
@@ -1459,7 +1353,6 @@
                 engine.updateHeaders(data.headers);
             }
         });
-
         try {
             let userOnMessage = null;
             const proto = Object.getPrototypeOf(self);
@@ -1485,7 +1378,6 @@
                 });
             }
         } catch (_) {}
-
         return function notifyReady() {
             nativePostMessage({
                 [msgTag]: true,
@@ -1493,7 +1385,6 @@
             });
         };
     }
-
     const capturedHeaders = {
         'client-id': CONFIG.defaultClientId
     };
@@ -1501,16 +1392,13 @@
     const activeWrappedBlobUrls = new Set();
     const pendingRevokes = new Map();
     const nativeWorkerPostMessageMap = new WeakMap();
-
     const NativeFetch = window.fetch.bind(window);
     const NativeWorker = window.Worker;
     const NativeRevokeObjectURL = URL.revokeObjectURL.bind(URL);
-
     let lastBannerState = null;
     let bannerAutoHideTimer = null;
     let bannerElement = null;
     let lastStallRecoveryAt = 0;
-
     function getBannerElement() {
         if (!CONFIG.showStatusBanner) {
             return null;
@@ -1547,7 +1435,6 @@
         }
         return bannerElement;
     }
-
     function updateStatusBanner(status) {
         if (!status || !CONFIG.showStatusBanner) {
             return;
@@ -1588,7 +1475,6 @@
             }
         }, 12000);
     }
-
     function scheduleStallRecovery(status) {
         if (!CONFIG.recoverStalledVideo || !status || !status.recoveredFromAd) {
             return;
@@ -1631,14 +1517,11 @@
             } catch (_) {}
         }, 3000);
     }
-
     function handleEngineStatus(status) {
         updateStatusBanner(status);
         scheduleStallRecovery(status);
     }
-
     const mainEngine = createAdStripEngine(CONFIG, capturedHeaders, NativeFetch, handleEngineStatus);
-
     function flushPendingRevoke(blobUrl) {
         activeWrappedBlobUrls.delete(blobUrl);
         const timer = pendingRevokes.get(blobUrl);
@@ -1650,7 +1533,6 @@
             } catch (_) {}
         }
     }
-
     URL.revokeObjectURL = function(url) {
         const strUrl = String(url || '');
         if (activeWrappedBlobUrls.has(strUrl)) {
@@ -1668,7 +1550,6 @@
         }
         return NativeRevokeObjectURL(url);
     };
-
     function readHeadersFromRequest(input, init) {
         const collected = Object.create(null);
         const allowed = {
@@ -1719,7 +1600,6 @@
         }
         return collected;
     }
-
     function propagateHeaders(nextHeaders) {
         let changed = false;
         const keys = Object.keys(nextHeaders);
@@ -1747,7 +1627,6 @@
             }
         });
     }
-
     window.fetch = function(input, init) {
         let urlStr = '';
         if (typeof input === 'string') {
@@ -1757,7 +1636,6 @@
         } else if (input && typeof input.href === 'string') {
             urlStr = input.href;
         }
-
         try {
             if (urlStr) {
                 const parsedUrl = new URL(urlStr, window.location.href);
@@ -1767,26 +1645,21 @@
                 }
             }
         } catch (_) {}
-
         return mainEngine.handleFetch(input, init);
     };
-
     if (typeof NativeWorker === 'function') {
         class PatchedWorker extends NativeWorker {
             constructor(scriptURL, options) {
                 const rawUrl = scriptURL && typeof scriptURL === 'object' && typeof scriptURL.href === 'string'
                     ? scriptURL.href
                     : String(scriptURL);
-
                 let resolvedUrl = rawUrl;
                 try {
                     resolvedUrl = new URL(rawUrl, window.location.href).href;
                 } catch (_) {}
-
                 let finalUrl = scriptURL;
                 let wrappedSourceUrl = '';
                 const isModule = Boolean(options && options.type === 'module');
-
                 try {
                     const bootstrapPrefix =
                         'const __notifyReady = (' +
@@ -1797,11 +1670,9 @@
                         JSON.stringify(capturedHeaders) + ',' +
                         createAdStripEngine.toString() +
                         ');\n';
-
                     const loaderTail = isModule
                         ? 'import(' + JSON.stringify(resolvedUrl) + ').finally(__notifyReady).catch(function(e){setTimeout(function(){throw e;},0);});\n'
                         : 'try{importScripts(' + JSON.stringify(resolvedUrl) + ');}finally{__notifyReady();}\n';
-
                     const blob = new Blob([bootstrapPrefix + loaderTail], { type: 'text/javascript' });
                     wrappedSourceUrl = URL.createObjectURL(blob);
                     finalUrl = wrappedSourceUrl;
@@ -1812,21 +1683,16 @@
                     finalUrl = scriptURL;
                     wrappedSourceUrl = '';
                 }
-
                 super(finalUrl, options);
-
                 const workerInstance = this;
                 const nativePost = NativeWorker.prototype.postMessage.bind(workerInstance);
                 const nativeAdd = NativeWorker.prototype.addEventListener.bind(workerInstance);
                 const nativeRemove = NativeWorker.prototype.removeEventListener.bind(workerInstance);
                 const nativeTerminate = NativeWorker.prototype.terminate.bind(workerInstance);
-
                 nativeWorkerPostMessageMap.set(workerInstance, nativePost);
                 activeWorkers.add(workerInstance);
-
                 const listenerMap = new WeakMap();
                 let userOnMessage = null;
-
                 nativeAdd('message', function(event) {
                     const data = event && event.data;
                     if (!data || data[MSG_TAG] !== true) {
@@ -1852,7 +1718,6 @@
                         handleEngineStatus(data);
                     }
                 });
-
                 workerInstance.addEventListener = function(type, listener, listenerOptions) {
                     if (
                         type === 'message' &&
@@ -1875,14 +1740,12 @@
                     }
                     return nativeAdd(type, listener, listenerOptions);
                 };
-
                 workerInstance.removeEventListener = function(type, listener, listenerOptions) {
                     if (type === 'message' && listener && listenerMap.has(listener)) {
                         return nativeRemove(type, listenerMap.get(listener), listenerOptions);
                     }
                     return nativeRemove(type, listener, listenerOptions);
                 };
-
                 try {
                     const protoDesc = Object.getOwnPropertyDescriptor(NativeWorker.prototype, 'onmessage');
                     if (protoDesc && protoDesc.set) {
@@ -1904,7 +1767,6 @@
                         });
                     }
                 } catch (_) {}
-
                 workerInstance.terminate = function() {
                     activeWorkers.delete(workerInstance);
                     if (resolvedUrl.startsWith('blob:')) {
@@ -1919,7 +1781,14 @@
                 };
             }
         }
-
         window.Worker = PatchedWorker;
+    }
+    if (CONFIG.debug) {
+        try {
+            console.log('[twitch-videoad] Initialized', {
+                useBackupStreams: CONFIG.useBackupStreams,
+                showStatusBanner: CONFIG.showStatusBanner
+            });
+        } catch (_) {}
     }
 })();

@@ -282,14 +282,32 @@ function createWindowHarness({ fetchImpl, args = [], useSubstitutedArgs = false 
 test('1. uBlock Origin resource format compliance', () => {
     assert.ok(!RAW_SOURCE.startsWith('\uFEFF'), 'Must not contain UTF-8 BOM');
     assert.ok(!RAW_SOURCE.includes('\r\n'), 'Must use LF line endings only');
+    assert.ok(RAW_SOURCE.endsWith('\n'), 'Must end with a single LF');
     const lines = RAW_SOURCE.split('\n');
     assert.equal(lines[0], '/// twitch-videoad.js', 'Line 1 must be exact uBO scriptlet header');
-    for (let i = 1; i < lines.length; i++) {
+    assert.equal(lines[lines.length - 1], '', 'Last split element after trailing LF must be empty');
+    for (let i = 1; i < lines.length - 1; i++) {
         assert.ok(
             !lines[i].startsWith('///'),
             `Line ${i + 1} must not start with /// so uBO does not split the resource`
         );
+        assert.ok(
+            lines[i].trim().length > 0,
+            `Line ${i + 1} must not be blank (uBO resourcesFromString stops a resource block at the first blank line)`
+        );
     }
+
+    // Simulate uBO resourcesFromString parser: read lines after `/// twitch-videoad.js` until first blank line
+    const bodyLines = [];
+    for (let i = 1; i < lines.length; i++) {
+        if (lines[i].trim() === '') {
+            break;
+        }
+        bodyLines.push(lines[i]);
+    }
+    assert.equal(bodyLines.length, lines.length - 2, 'uBO parser must capture the entire script body');
+    const parsedBody = bodyLines.join('\n');
+    assert.doesNotThrow(() => new Function(parsedBody), 'Parsed uBO resource body must compile cleanly');
 });
 
 test('2. Optional arg parsing and double-injection guard', () => {

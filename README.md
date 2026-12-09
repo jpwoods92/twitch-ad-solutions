@@ -34,7 +34,7 @@ uBlock Origin fetches `userResourcesLocation` over HTTP(S) (or `file:///` in Chr
 - **Local `file://` URL (Chromium MV2 only; Firefox blocks `file://` fetches from extensions):**
   `file:///mnt/Games3/Code_Projects/twitch-ad-solutions/twitch-videoad.js`
 
-> **Important:** `/// twitch-videoad.js` must remain on line 1 with LF line endings and no other lines starting with `///`.
+> **Important:** `/// twitch-videoad.js` must remain on line 1 with LF line endings, no other lines starting with `///`, and **no blank lines** inside the scriptlet body (uBlock Origin's resource parser uses blank lines to delimit resources).
 
 ### 2. Configure uBlock Origin
 
