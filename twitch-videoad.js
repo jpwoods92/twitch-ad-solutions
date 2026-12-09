@@ -17,10 +17,9 @@
     }
     const CONFIG = {
         backupPlayerTypes: [
+            'site',
             'popout',
             'embed',
-            'site',
-            'autoplay',
             'picture-in-picture',
             'thunderdome',
             'frontpage'
@@ -30,7 +29,7 @@
         allowCodecMismatchFallback: true,
         forwardClientIntegrity: true,
         backupTokenTtlMs: 12 * 60 * 1000,
-        backupRequestTimeoutMs: 4000,
+        backupRequestTimeoutMs: 2500,
         backupRetryCooldownMs: 6000,
         cleanPollsRequired: 1,
         showStatusBanner: true,
@@ -56,9 +55,10 @@
         }
     }
     const MSG_TAG = '__twitchAdStrip';
-    function createAdStripEngine(config, initialHeaders, realFetch, onStatus) {
+    function createAdStripEngine(config, initialHeaders, realFetch, onStatus, onMasterTracked, initialChannel) {
         const streamInfos = new Map();
         const streamInfosByUrl = new Map();
+        let channelHint = typeof initialChannel === 'string' ? initialChannel.toLowerCase() : '';
         const capturedHeaders = Object.assign(
             { 'client-id': config.defaultClientId },
             initialHeaders || {}
@@ -127,6 +127,50 @@
                 const key = allowed[i];
                 if (typeof nextHeaders[key] === 'string' && nextHeaders[key]) {
                     capturedHeaders[key] = nextHeaders[key];
+                }
+            }
+        }
+        function updateChannelHint(channel) {
+            if (typeof channel === 'string' && channel) {
+                channelHint = channel.toLowerCase();
+            }
+        }
+        function updateStreamInfo(masterPayload) {
+            if (!masterPayload || !masterPayload.channelName) {
+                return;
+            }
+            const channelName = String(masterPayload.channelName).toLowerCase();
+            const existing = streamInfos.get(channelName);
+            let usherParams = null;
+            try {
+                if (Array.isArray(masterPayload.usherParamsEntries)) {
+                    usherParams = new URLSearchParams(masterPayload.usherParamsEntries);
+                }
+            } catch (_) {}
+            const variants = Array.isArray(masterPayload.variants) ? masterPayload.variants : [];
+            const info = {
+                channelName: channelName,
+                isVod: Boolean(masterPayload.isVod),
+                usherParams: usherParams,
+                variants: variants,
+                hevcDetected: Boolean(masterPayload.hevcDetected),
+                activeBackup: existing ? existing.activeBackup : null,
+                lastWorkingPlayerType: existing ? existing.lastWorkingPlayerType : null,
+                nextBackupSearchAt: existing ? existing.nextBackupSearchAt : 0,
+                backupSearchPromise: null,
+                inAdBreak: existing ? existing.inAdBreak : false,
+                hasSeenCleanLive: existing ? existing.hasSeenCleanLive : false,
+                cleanPollStreak: existing ? existing.cleanPollStreak : 0
+            };
+            setBoundedMap(streamInfos, info.channelName, info, config.maxCachedChannels);
+            for (let i = 0; i < variants.length; i++) {
+                if (variants[i] && variants[i].url) {
+                    setBoundedMap(
+                        streamInfosByUrl,
+                        variants[i].url,
+                        { info: info, variant: variants[i] },
+                        config.maxCachedVariantUrls
+                    );
                 }
             }
         }
@@ -911,11 +955,27 @@
                 );
             }
             if (!res.ok) {
+                emitStatus({
+                    state: 'diag',
+                    event: 'backup_attempt',
+                    playerType: playerType,
+                    stage: 'gql',
+                    ok: false,
+                    httpStatus: res.status
+                });
                 return null;
             }
             const json = await res.json();
             const token = json && json.data && json.data.streamPlaybackAccessToken;
             if (!token || !token.value || !token.signature) {
+                emitStatus({
+                    state: 'diag',
+                    event: 'backup_attempt',
+                    playerType: playerType,
+                    stage: 'gql_empty',
+                    ok: false,
+                    httpStatus: res.status
+                });
                 return null;
             }
             return token;
@@ -958,11 +1018,27 @@
                 config.backupRequestTimeoutMs
             );
             if (!res.ok) {
+                emitStatus({
+                    state: 'diag',
+                    event: 'backup_attempt',
+                    playerType: playerType,
+                    stage: 'usher',
+                    ok: false,
+                    httpStatus: res.status
+                });
                 return null;
             }
             const text = await res.text();
             const variants = parseMasterM3U8(text, url.href);
             if (variants.length === 0) {
+                emitStatus({
+                    state: 'diag',
+                    event: 'backup_attempt',
+                    playerType: playerType,
+                    stage: 'usher_empty',
+                    ok: false,
+                    httpStatus: res.status
+                });
                 return null;
             }
             return { masterUrl: url.href, variants: variants };
@@ -974,6 +1050,14 @@
                 config.allowCodecMismatchFallback
             );
             if (!match || !match.variant) {
+                emitStatus({
+                    state: 'diag',
+                    event: 'backup_attempt',
+                    playerType: backupEntry.playerType,
+                    stage: 'variant_match',
+                    ok: false,
+                    httpStatus: 0
+                });
                 return null;
             }
             const res = await fetchWithTimeout(
@@ -982,11 +1066,27 @@
                 config.backupRequestTimeoutMs
             );
             if (!res.ok) {
+                emitStatus({
+                    state: 'diag',
+                    event: 'backup_attempt',
+                    playerType: backupEntry.playerType,
+                    stage: 'media',
+                    ok: false,
+                    httpStatus: res.status
+                });
                 return null;
             }
             const rawText = await res.text();
             const parsed = parseMediaM3U8(rawText);
             if (parsed.adSegmentCount > 0 || parsed.segments.length === 0) {
+                emitStatus({
+                    state: 'diag',
+                    event: 'backup_attempt',
+                    playerType: backupEntry.playerType,
+                    stage: parsed.adSegmentCount > 0 ? 'media_ad' : 'media_empty',
+                    ok: false,
+                    httpStatus: res.status
+                });
                 return null;
             }
             const cleanedText = parsed.hadAdTags ? stripAdsFromM3U8(rawText).text : rawText;
@@ -1059,6 +1159,14 @@
                             info.activeBackup = candidate;
                             info.lastWorkingPlayerType = playerType;
                             info.nextBackupSearchAt = 0;
+                            emitStatus({
+                                state: 'diag',
+                                event: 'backup_attempt',
+                                playerType: playerType,
+                                stage: 'media',
+                                ok: true,
+                                httpStatus: 200
+                            });
                             logDebug('Using backup playerType:', playerType, testMedia.qualityLabel);
                             return { candidate: candidate, initialResult: testMedia };
                         }
@@ -1201,6 +1309,26 @@
                             config.maxCachedVariantUrls
                         );
                     }
+                    if (!info.isVod) {
+                        channelHint = info.channelName;
+                    }
+                    if (typeof onMasterTracked === 'function') {
+                        try {
+                            const usherParamsEntries = [];
+                            if (usherMeta.params && typeof usherMeta.params.forEach === 'function') {
+                                usherMeta.params.forEach(function(val, key) {
+                                    usherParamsEntries.push([key, val]);
+                                });
+                            }
+                            onMasterTracked({
+                                channelName: info.channelName,
+                                isVod: info.isVod,
+                                usherParamsEntries: usherParamsEntries,
+                                variants: variants,
+                                hevcDetected: hevcDetected
+                            });
+                        } catch (_) {}
+                    }
                     logDebug('Tracked master playlist for', info.channelName, 'variants:', variants.length);
                 } catch (err) {
                     logDebug('Master parse error:', err && err.message);
@@ -1215,9 +1343,29 @@
                 try {
                     const rawText = await response.clone().text();
                     const entry = streamInfosByUrl.get(urlStr) || streamInfosByUrl.get(response.url || '');
-                    const info = entry ? entry.info : null;
+                    let info = entry ? entry.info : null;
                     const targetVariant = entry ? entry.variant : null;
                     const parsed = parseMediaM3U8(rawText);
+                    if (!info && channelHint && !parsed.isVod) {
+                        info = streamInfos.get(channelHint) || null;
+                        if (!info) {
+                            info = {
+                                channelName: channelHint,
+                                isVod: false,
+                                usherParams: null,
+                                variants: [],
+                                hevcDetected: false,
+                                activeBackup: null,
+                                lastWorkingPlayerType: null,
+                                nextBackupSearchAt: 0,
+                                backupSearchPromise: null,
+                                inAdBreak: false,
+                                hasSeenCleanLive: false,
+                                cleanPollStreak: 0
+                            };
+                            setBoundedMap(streamInfos, info.channelName, info, config.maxCachedChannels);
+                        }
+                    }
                     const detection = detectAds(rawText, parsed, info ? info.hasSeenCleanLive : false);
                     if (!detection.hasAdSegments && !detection.hasAdTags) {
                         if (info) {
@@ -1296,6 +1444,8 @@
         return {
             handleFetch: handleFetch,
             updateHeaders: updateHeaders,
+            updateStreamInfo: updateStreamInfo,
+            updateChannelHint: updateChannelHint,
             parseMasterM3U8: parseMasterM3U8,
             selectMatchingVariant: selectMatchingVariant,
             parseMediaM3U8: parseMediaM3U8,
@@ -1304,7 +1454,7 @@
             resolvePlaylistUrls: resolvePlaylistUrls
         };
     }
-    function workerBootstrap(msgTag, config, initialHeaders, engineFactory) {
+    function workerBootstrap(msgTag, config, initialHeaders, initialChannel, engineFactory) {
         const nativePostMessage = self.postMessage.bind(self);
         const nativeFetch = self.fetch.bind(self);
         const nativeAddEventListener = self.addEventListener.bind(self);
@@ -1314,7 +1464,7 @@
                 [msgTag]: true,
                 type: 'STATUS'
             }));
-        });
+        }, null, initialChannel);
         self.fetch = function(input, init) {
             return engine.handleFetch(input, init);
         };
@@ -1349,16 +1499,29 @@
             if (!data || data[msgTag] !== true) {
                 return;
             }
+            if (typeof event.stopImmediatePropagation === 'function') {
+                event.stopImmediatePropagation();
+            }
             if (data.type === 'UPDATE_HEADERS') {
                 engine.updateHeaders(data.headers);
+            } else if (data.type === 'UPDATE_STREAM_INFO') {
+                engine.updateStreamInfo(data.master);
+            } else if (data.type === 'UPDATE_CHANNEL') {
+                engine.updateChannelHint(data.channel);
             }
         });
         try {
             let userOnMessage = null;
-            const proto = Object.getPrototypeOf(self);
-            const desc =
-                Object.getOwnPropertyDescriptor(self, 'onmessage') ||
-                (proto && Object.getOwnPropertyDescriptor(proto, 'onmessage'));
+            let desc = null;
+            let proto = self;
+            while (proto) {
+                desc = Object.getOwnPropertyDescriptor(proto, 'onmessage');
+                if (desc && desc.set && desc.get) {
+                    break;
+                }
+                desc = null;
+                proto = Object.getPrototypeOf(proto);
+            }
             if (desc && desc.set && desc.get) {
                 Object.defineProperty(self, 'onmessage', {
                     configurable: true,
@@ -1395,10 +1558,79 @@
     const NativeFetch = window.fetch.bind(window);
     const NativeWorker = window.Worker;
     const NativeRevokeObjectURL = URL.revokeObjectURL.bind(URL);
+    let latestMasterInfo = null;
+    let lastLocationChannel = '';
     let lastBannerState = null;
     let bannerAutoHideTimer = null;
     let bannerElement = null;
     let lastStallRecoveryAt = 0;
+    const RESERVED_TWITCH_PATHS = {
+        directory: true,
+        videos: true,
+        clips: true,
+        downloads: true,
+        jobs: true,
+        settings: true,
+        subscriptions: true,
+        inventory: true,
+        drops: true,
+        wallet: true,
+        turbo: true,
+        prime: true,
+        moderator: true,
+        popout: true,
+        u: true,
+        p: true,
+        search: true,
+        following: true,
+        browse: true
+    };
+    function getChannelFromLocation() {
+        try {
+            const u = new URL(window.location.href);
+            const parts = u.pathname.split('/').filter(Boolean);
+            if (parts.length === 1) {
+                const slug = parts[0].toLowerCase();
+                if (!RESERVED_TWITCH_PATHS[slug]) {
+                    return slug;
+                }
+            } else if (parts.length >= 2 && parts[0].toLowerCase() === 'popout') {
+                const slug = parts[1].toLowerCase();
+                if (!RESERVED_TWITCH_PATHS[slug]) {
+                    return slug;
+                }
+            }
+        } catch (_) {}
+        return '';
+    }
+    const debugState = {
+        hookedWorkers: 0,
+        skippedWorkers: 0,
+        lastWorkerError: null,
+        lastChannel: null,
+        lastStatus: null,
+        events: []
+    };
+    function pushDebugEvent(entry) {
+        debugState.events.push(Object.assign({ ts: Date.now() }, entry));
+        if (debugState.events.length > 30) {
+            debugState.events.shift();
+        }
+    }
+    try {
+        Object.defineProperty(window, '__twitchAdStripDebug', {
+            value: debugState,
+            configurable: true,
+            enumerable: false,
+            writable: false
+        });
+    } catch (_) {
+        window.__twitchAdStripDebug = debugState;
+    }
+    lastLocationChannel = getChannelFromLocation();
+    if (lastLocationChannel) {
+        debugState.lastChannel = lastLocationChannel;
+    }
     function getBannerElement() {
         if (!CONFIG.showStatusBanner) {
             return null;
@@ -1518,10 +1750,71 @@
         }, 3000);
     }
     function handleEngineStatus(status) {
+        if (!status) {
+            return;
+        }
+        if (status.state === 'diag') {
+            pushDebugEvent({
+                event: status.event || 'diag',
+                playerType: status.playerType || '',
+                stage: status.stage || '',
+                ok: Boolean(status.ok),
+                httpStatus: status.httpStatus || 0
+            });
+            return;
+        }
+        debugState.lastStatus = {
+            state: status.state,
+            channel: status.channel || '',
+            playerType: status.playerType || '',
+            qualityLabel: status.qualityLabel || '',
+            strippedCount: status.strippedCount || 0,
+            keptCount: status.keptCount || 0
+        };
+        if (status.channel) {
+            debugState.lastChannel = status.channel;
+        }
+        pushDebugEvent(Object.assign({ event: 'status' }, debugState.lastStatus));
         updateStatusBanner(status);
         scheduleStallRecovery(status);
     }
-    const mainEngine = createAdStripEngine(CONFIG, capturedHeaders, NativeFetch, handleEngineStatus);
+    function broadcastToActiveWorkers(message) {
+        activeWorkers.forEach(function(worker) {
+            const post = nativeWorkerPostMessageMap.get(worker);
+            if (post) {
+                try {
+                    post(message);
+                } catch (_) {}
+            }
+        });
+    }
+    function handleMasterTracked(masterPayload) {
+        if (!masterPayload) {
+            return;
+        }
+        latestMasterInfo = masterPayload;
+        if (!masterPayload.isVod && masterPayload.channelName) {
+            debugState.lastChannel = masterPayload.channelName;
+        }
+        pushDebugEvent({
+            event: 'master',
+            channel: masterPayload.channelName || '',
+            variants: Array.isArray(masterPayload.variants) ? masterPayload.variants.length : 0
+        });
+        broadcastToActiveWorkers({
+            [MSG_TAG]: true,
+            type: 'UPDATE_STREAM_INFO',
+            master: masterPayload
+        });
+    }
+    const mainEngine = createAdStripEngine(
+        CONFIG,
+        capturedHeaders,
+        NativeFetch,
+        handleEngineStatus,
+        handleMasterTracked,
+        lastLocationChannel
+    );
     function flushPendingRevoke(blobUrl) {
         activeWrappedBlobUrls.delete(blobUrl);
         const timer = pendingRevokes.get(blobUrl);
@@ -1627,7 +1920,21 @@
             }
         });
     }
+    function syncLocationChannel() {
+        const currentChannel = getChannelFromLocation();
+        if (currentChannel && currentChannel !== lastLocationChannel) {
+            lastLocationChannel = currentChannel;
+            debugState.lastChannel = currentChannel;
+            mainEngine.updateChannelHint(currentChannel);
+            broadcastToActiveWorkers({
+                [MSG_TAG]: true,
+                type: 'UPDATE_CHANNEL',
+                channel: currentChannel
+            });
+        }
+    }
     window.fetch = function(input, init) {
+        syncLocationChannel();
         let urlStr = '';
         if (typeof input === 'string') {
             urlStr = input;
@@ -1647,6 +1954,26 @@
         } catch (_) {}
         return mainEngine.handleFetch(input, init);
     };
+    function readBlobTextSync(url) {
+        if (typeof XMLHttpRequest !== 'function') {
+            return null;
+        }
+        try {
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', url, false);
+            xhr.send(null);
+            if ((xhr.status === 200 || xhr.status === 0) && typeof xhr.responseText === 'string') {
+                return xhr.responseText;
+            }
+        } catch (_) {}
+        return null;
+    }
+    function isTwitchPlayerWorkerUrl(url) {
+        return /amazon-ivs|wasmworker|twitchcdn|ttvnw/i.test(String(url || ''));
+    }
+    function isTwitchPlayerWorkerSource(text) {
+        return /amazon-ivs|wasmworker|twitchcdn|ttvnw|video-weaver|importScripts\s*\(/i.test(String(text || ''));
+    }
     if (typeof NativeWorker === 'function') {
         class PatchedWorker extends NativeWorker {
             constructor(scriptURL, options) {
@@ -1659,31 +1986,72 @@
                 } catch (_) {}
                 let finalUrl = scriptURL;
                 let wrappedSourceUrl = '';
+                let isHooked = false;
                 const isModule = Boolean(options && options.type === 'module');
+                const currentChannel = getChannelFromLocation() || lastLocationChannel;
                 try {
-                    const bootstrapPrefix =
-                        'const __notifyReady = (' +
-                        workerBootstrap.toString() +
-                        ')(' +
-                        JSON.stringify(MSG_TAG) + ',' +
-                        JSON.stringify(CONFIG) + ',' +
-                        JSON.stringify(capturedHeaders) + ',' +
-                        createAdStripEngine.toString() +
-                        ');\n';
-                    const loaderTail = isModule
-                        ? 'import(' + JSON.stringify(resolvedUrl) + ').finally(__notifyReady).catch(function(e){setTimeout(function(){throw e;},0);});\n'
-                        : 'try{importScripts(' + JSON.stringify(resolvedUrl) + ');}finally{__notifyReady();}\n';
-                    const blob = new Blob([bootstrapPrefix + loaderTail], { type: 'text/javascript' });
-                    wrappedSourceUrl = URL.createObjectURL(blob);
-                    finalUrl = wrappedSourceUrl;
                     if (resolvedUrl.startsWith('blob:')) {
-                        activeWrappedBlobUrls.add(resolvedUrl);
+                        const origSource = readBlobTextSync(resolvedUrl);
+                        if (origSource !== null && !isTwitchPlayerWorkerSource(origSource)) {
+                            isHooked = false;
+                        } else {
+                            const bootstrapPrefix =
+                                'const __notifyReady = (' +
+                                workerBootstrap.toString() +
+                                ')(' +
+                                JSON.stringify(MSG_TAG) + ',' +
+                                JSON.stringify(CONFIG) + ',' +
+                                JSON.stringify(capturedHeaders) + ',' +
+                                JSON.stringify(currentChannel) + ',' +
+                                createAdStripEngine.toString() +
+                                ');\n';
+                            let workerBody = '';
+                            if (origSource !== null) {
+                                workerBody = bootstrapPrefix + 'setTimeout(__notifyReady,0);\n' + origSource + '\n';
+                            } else {
+                                const loaderTail = isModule
+                                    ? 'import(' + JSON.stringify(resolvedUrl) + ').finally(__notifyReady).catch(function(e){setTimeout(function(){throw e;},0);});\n'
+                                    : 'try{importScripts(' + JSON.stringify(resolvedUrl) + ');}finally{__notifyReady();}\n';
+                                workerBody = bootstrapPrefix + loaderTail;
+                                activeWrappedBlobUrls.add(resolvedUrl);
+                            }
+                            const blob = new Blob([workerBody], { type: 'text/javascript' });
+                            wrappedSourceUrl = URL.createObjectURL(blob);
+                            finalUrl = wrappedSourceUrl;
+                            isHooked = true;
+                        }
+                    } else if (isTwitchPlayerWorkerUrl(resolvedUrl)) {
+                        const bootstrapPrefix =
+                            'const __notifyReady = (' +
+                            workerBootstrap.toString() +
+                            ')(' +
+                            JSON.stringify(MSG_TAG) + ',' +
+                            JSON.stringify(CONFIG) + ',' +
+                            JSON.stringify(capturedHeaders) + ',' +
+                            JSON.stringify(currentChannel) + ',' +
+                            createAdStripEngine.toString() +
+                            ');\n';
+                        const loaderTail = isModule
+                            ? 'import(' + JSON.stringify(resolvedUrl) + ').finally(__notifyReady).catch(function(e){setTimeout(function(){throw e;},0);});\n'
+                            : 'try{importScripts(' + JSON.stringify(resolvedUrl) + ');}finally{__notifyReady();}\n';
+                        const blob = new Blob([bootstrapPrefix + loaderTail], { type: 'text/javascript' });
+                        wrappedSourceUrl = URL.createObjectURL(blob);
+                        finalUrl = wrappedSourceUrl;
+                        isHooked = true;
                     }
                 } catch (_) {
                     finalUrl = scriptURL;
                     wrappedSourceUrl = '';
+                    isHooked = false;
                 }
                 super(finalUrl, options);
+                if (!isHooked) {
+                    debugState.skippedWorkers++;
+                    pushDebugEvent({ event: 'worker_skipped', url: resolvedUrl.slice(0, 120) });
+                    return;
+                }
+                debugState.hookedWorkers++;
+                pushDebugEvent({ event: 'worker_hooked', url: resolvedUrl.slice(0, 120) });
                 const workerInstance = this;
                 const nativePost = NativeWorker.prototype.postMessage.bind(workerInstance);
                 const nativeAdd = NativeWorker.prototype.addEventListener.bind(workerInstance);
@@ -1693,10 +2061,23 @@
                 activeWorkers.add(workerInstance);
                 const listenerMap = new WeakMap();
                 let userOnMessage = null;
+                nativeAdd('error', function(errEvent) {
+                    const msg = (errEvent && errEvent.message) ? String(errEvent.message) : 'Worker error';
+                    debugState.lastWorkerError = msg;
+                    pushDebugEvent({ event: 'worker_error', message: msg });
+                    if (CONFIG.debug) {
+                        try {
+                            console.error('[twitch-videoad] Worker error:', msg);
+                        } catch (_) {}
+                    }
+                });
                 nativeAdd('message', function(event) {
                     const data = event && event.data;
                     if (!data || data[MSG_TAG] !== true) {
                         return;
+                    }
+                    if (typeof event.stopImmediatePropagation === 'function') {
+                        event.stopImmediatePropagation();
                     }
                     if (data.type === 'WORKER_READY') {
                         if (resolvedUrl.startsWith('blob:')) {
@@ -1713,6 +2094,13 @@
                                 type: 'UPDATE_HEADERS',
                                 headers: Object.assign({}, capturedHeaders)
                             });
+                            if (latestMasterInfo) {
+                                nativePost({
+                                    [MSG_TAG]: true,
+                                    type: 'UPDATE_STREAM_INFO',
+                                    master: latestMasterInfo
+                                });
+                            }
                         } catch (_) {}
                     } else if (data.type === 'STATUS') {
                         handleEngineStatus(data);
@@ -1747,7 +2135,16 @@
                     return nativeRemove(type, listener, listenerOptions);
                 };
                 try {
-                    const protoDesc = Object.getOwnPropertyDescriptor(NativeWorker.prototype, 'onmessage');
+                    let protoDesc = null;
+                    let proto = NativeWorker.prototype;
+                    while (proto) {
+                        protoDesc = Object.getOwnPropertyDescriptor(proto, 'onmessage');
+                        if (protoDesc && protoDesc.set) {
+                            break;
+                        }
+                        protoDesc = null;
+                        proto = Object.getPrototypeOf(proto);
+                    }
                     if (protoDesc && protoDesc.set) {
                         Object.defineProperty(workerInstance, 'onmessage', {
                             configurable: true,

@@ -52,7 +52,7 @@ function createMockDom() {
     };
 }
 
-function createWindowHarness({ fetchImpl, args = [], useSubstitutedArgs = false } = {}) {
+function createWindowHarness({ fetchImpl, xhrImpl, args = [], useSubstitutedArgs = false } = {}) {
     const blobs = new Map();
     const revokedUrls = [];
     let blobSeq = 0;
@@ -153,6 +153,8 @@ function createWindowHarness({ fetchImpl, args = [], useSubstitutedArgs = false 
         fetch: fetchImpl || (async () => new Response('', { status: 404 })),
         Worker: MockWorker,
         URL: MockURL,
+        URLSearchParams,
+        XMLHttpRequest: xhrImpl,
         Blob,
         Headers,
         Response,
@@ -186,7 +188,7 @@ function createWindowHarness({ fetchImpl, args = [], useSubstitutedArgs = false 
     vm.createContext(winContext);
     vm.runInContext(code, winContext, { filename: 'twitch-videoad.js' });
 
-    async function bootWorkerInstance(workerInstance, workerFetchImpl) {
+    async function bootWorkerInstance(workerInstance, workerFetchImpl, { deepProtoOnMessage = false } = {}) {
         const blob = blobs.get(workerInstance.scriptURL);
         assert.ok(blob, 'Expected wrapped worker Blob URL to exist');
         const workerCode = await blob.text();
@@ -194,7 +196,21 @@ function createWindowHarness({ fetchImpl, args = [], useSubstitutedArgs = false 
         const workerListeners = new Map();
         let workerOnMessage = null;
 
-        const workerGlobal = {
+        const protoBase = {};
+        Object.defineProperty(protoBase, 'onmessage', {
+            configurable: true,
+            enumerable: true,
+            get() {
+                return workerOnMessage;
+            },
+            set(fn) {
+                workerOnMessage = fn;
+            }
+        });
+        const protoMid = Object.create(protoBase);
+        const workerGlobal = {};
+
+        Object.assign(workerGlobal, {
             fetch: workerFetchImpl || fetchImpl || (async () => new Response('', { status: 404 })),
             postMessage(data) {
                 workerInstance._emitToHost(data);
@@ -229,11 +245,12 @@ function createWindowHarness({ fetchImpl, args = [], useSubstitutedArgs = false 
                 }
             },
             URL,
+            URLSearchParams,
             Headers,
             Response,
             Request,
             AbortController,
-            setTimeout,
+            setTimeout: unrefSetTimeout,
             clearTimeout,
             console: winContext.console,
             Map,
@@ -248,22 +265,30 @@ function createWindowHarness({ fetchImpl, args = [], useSubstitutedArgs = false 
             String,
             Array,
             Error
-        };
-        Object.defineProperty(workerGlobal, 'onmessage', {
-            configurable: true,
-            enumerable: true,
-            get() {
-                return workerOnMessage;
-            },
-            set(fn) {
-                workerOnMessage = fn;
-            }
         });
+        if (!deepProtoOnMessage) {
+            Object.defineProperty(workerGlobal, 'onmessage', {
+                configurable: true,
+                enumerable: true,
+                get() {
+                    return workerOnMessage;
+                },
+                set(fn) {
+                    workerOnMessage = fn;
+                }
+            });
+        }
         workerGlobal.self = workerGlobal;
         workerGlobal.globalThis = workerGlobal;
         workerInstance._workerGlobal = workerGlobal;
 
         vm.createContext(workerGlobal);
+        if (deepProtoOnMessage) {
+            Object.setPrototypeOf(
+                vm.runInContext('Object.getPrototypeOf(self)', workerGlobal),
+                protoMid
+            );
+        }
         vm.runInContext(workerCode, workerGlobal, { filename: 'wrapped-worker.js' });
         return { workerGlobal, workerCode };
     }
@@ -384,11 +409,11 @@ test('3. Worker serialization, zero closure leaks, URL.revokeObjectURL deferral,
     assert.deepEqual(workerOnMsgReceived, [{ type: 'USER_CMD', value: 42 }]);
 
     // Module worker wrapper uses dynamic import() rather than importScripts()
-    const modWorker = new harness.win.Worker('/assets/mod-worker.js', { type: 'module' });
+    const modWorker = new harness.win.Worker('/assets/amazon-ivs-wasmworker.min.js', { type: 'module' });
     const modBlob = harness.blobs.get(modWorker.scriptURL);
     const modCode = await modBlob.text();
     assert.ok(
-        modCode.includes('import("https://www.twitch.tv/assets/mod-worker.js")'),
+        modCode.includes('import("https://www.twitch.tv/assets/amazon-ivs-wasmworker.min.js")'),
         'Module worker must dynamically import resolved module URL'
     );
     assert.ok(!modCode.includes('importScripts('), 'Module worker must not call importScripts');
@@ -501,7 +526,7 @@ test('4. GQL header capture, privacy (no Authorization/Cookie), and Client-Integ
     // Register primary master with primary-720.m3u8
     const customFetch = async (input, init) => {
         const u = typeof input === 'string' ? input : input.url;
-        if (u.includes('player_type=site')) {
+        if (u.includes('player_type=site') && u.includes('token=x')) {
             return new Response(primaryMaster, { status: 200 });
         }
         return fetchMock(input, init);
@@ -734,8 +759,8 @@ test('7. Tier 1 backup swap lifecycle, deduplication, cooldown, and recovery', a
         harness.win.fetch('https://video-weaver.ttvnw.net/primary/1080.m3u8'),
         harness.win.fetch('https://video-weaver.ttvnw.net/primary/1080.m3u8')
     ]);
-    assert.equal(gqlCallCount, 2, 'Should try popout then embed once across concurrent polls');
-    assert.deepEqual(playerTypesTried, ['popout', 'embed']);
+    assert.equal(gqlCallCount, 3, 'Should try site, popout, then embed once across concurrent polls');
+    assert.deepEqual(playerTypesTried, ['site', 'popout', 'embed']);
 
     const t1 = await r1.text();
     const t2 = await r2.text();
@@ -756,7 +781,7 @@ test('7. Tier 1 backup swap lifecycle, deduplication, cooldown, and recovery', a
     // Next ad poll reuses cached activeBackup (no new GQL calls)
     const r3 = await harness.win.fetch('https://video-weaver.ttvnw.net/primary/1080.m3u8');
     assert.ok((await r3.text()).includes('https://backup.ttvnw.net/chunk77.ts'));
-    assert.equal(gqlCallCount, 2);
+    assert.equal(gqlCallCount, 3);
 
     // Primary returns to clean -> drops activeBackup, hides banner
     adActive = false;
@@ -768,7 +793,7 @@ test('7. Tier 1 backup swap lifecycle, deduplication, cooldown, and recovery', a
     adActive = true;
     const r5 = await harness.win.fetch('https://video-weaver.ttvnw.net/primary/1080.m3u8');
     assert.ok((await r5.text()).includes('https://backup.ttvnw.net/chunk77.ts'));
-    assert.equal(playerTypesTried[2], 'embed', 'Should try lastWorkingPlayerType first');
+    assert.equal(playerTypesTried[3], 'embed', 'Should try lastWorkingPlayerType first');
 });
 
 test('8. Tier 2 M3U8 ad stripping covers pre-roll, mid-roll, leading ad, fMP4 MAP, lingering tags, DATERANGE/CUE windows, VOD, and strip-only', async () => {
@@ -966,12 +991,12 @@ test('9. Cooldown when all backups fail and fail-open resilience', async () => {
 
     await harness.win.fetch('https://usher.ttvnw.net/api/channel/hls/cooldown.m3u8?player_type=site&token=a&sig=b');
 
-    // First poll tries all 7 backupPlayerTypes and falls back to stripping
+    // First poll tries all 6 backupPlayerTypes and falls back to stripping
     const r1 = await harness.win.fetch('https://video-weaver.ttvnw.net/cd/720.m3u8');
     const t1 = await r1.text();
     assert.ok(!t1.includes('ad.example'));
     const callsAfterFirst = gqlCalls;
-    assert.equal(callsAfterFirst, 7);
+    assert.equal(callsAfterFirst, 6);
 
     // Immediate second poll respects backupRetryCooldownMs (no GQL spam)
     const r2 = await harness.win.fetch('https://video-weaver.ttvnw.net/cd/720.m3u8');
@@ -986,4 +1011,142 @@ test('9. Cooldown when all backups fail and fail-open resilience', async () => {
     });
     const resErr = await failOpenHarness.win.fetch('https://video-weaver.ttvnw.net/err.m3u8');
     assert.equal(resErr, badRes);
+});
+
+test('10. Selective worker wrapping and single-blob inline bundling for Twitch blob workers', async () => {
+    const blobSources = {
+        'blob:https://www.twitch.tv/unrelated-blob': 'self.onmessage = function() { postMessage("ok"); };',
+        'blob:https://www.twitch.tv/twitch-player-blob': 'importScripts("https://static.twitchcdn.net/assets/amazon-ivs-wasmworker.min.js");'
+    };
+
+    class MockXHR {
+        open(method, url) {
+            this._url = url;
+        }
+        send() {
+            if (Object.prototype.hasOwnProperty.call(blobSources, this._url)) {
+                this.status = 200;
+                this.responseText = blobSources[this._url];
+            } else {
+                this.status = 404;
+                this.responseText = '';
+            }
+        }
+    }
+
+    const harness = createWindowHarness({ xhrImpl: MockXHR });
+
+    const nonTwitchBlobWorker = new harness.win.Worker('blob:https://www.twitch.tv/unrelated-blob');
+    assert.equal(nonTwitchBlobWorker.scriptURL, 'blob:https://www.twitch.tv/unrelated-blob', 'Non-Twitch blob worker must not be wrapped');
+
+    const nonTwitchUrlWorker = new harness.win.Worker('https://www.twitch.tv/chat-worker.js');
+    assert.equal(nonTwitchUrlWorker.scriptURL, 'https://www.twitch.tv/chat-worker.js', 'Non-Twitch URL worker must not be wrapped');
+
+    assert.equal(harness.win.__twitchAdStripDebug.skippedWorkers, 2);
+    assert.equal(harness.win.__twitchAdStripDebug.hookedWorkers, 0);
+
+    const playerWorker = new harness.win.Worker('blob:https://www.twitch.tv/twitch-player-blob');
+    assert.notEqual(playerWorker.scriptURL, 'blob:https://www.twitch.tv/twitch-player-blob', 'Twitch blob worker must be wrapped');
+    assert.equal(harness.win.__twitchAdStripDebug.hookedWorkers, 1);
+
+    const wrappedBlob = harness.blobs.get(playerWorker.scriptURL);
+    const wrappedCode = await wrappedBlob.text();
+    assert.ok(
+        wrappedCode.includes('importScripts("https://static.twitchcdn.net/assets/amazon-ivs-wasmworker.min.js")'),
+        'Wrapped blob must inline the original worker source'
+    );
+    assert.ok(
+        !wrappedCode.includes('importScripts("blob:'),
+        'Wrapped blob must not nest importScripts("blob:...")'
+    );
+
+    const { workerGlobal } = await harness.bootWorkerInstance(playerWorker);
+    assert.deepEqual(
+        playerWorker._importedScripts,
+        ['https://static.twitchcdn.net/assets/amazon-ivs-wasmworker.min.js']
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(typeof workerGlobal.fetch, 'function');
+});
+
+test('11. Cross-thread streamInfos sync, deep prototype onmessage isolation, and non-secret debug trace', async () => {
+    const primaryMaster = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A",FRAME-RATE=60',
+        'https://video-weaver.ttvnw.net/sync/1080.m3u8'
+    ].join('\n');
+    const adMedia = [
+        '#EXTM3U',
+        '#EXT-X-MEDIA-SEQUENCE:10',
+        '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="2026-12-08T00:00:00Z",DURATION=6.0',
+        '#EXTINF:2.0,Amazon|1',
+        'https://stitched-ad.example/ad10.ts'
+    ].join('\n');
+    const backupMaster = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1280x720,CODECS="avc1.64002A",FRAME-RATE=60',
+        'https://backup.ttvnw.net/sync-720.m3u8'
+    ].join('\n');
+    const cleanBackupMedia = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:42\n#EXTINF:2.0,live\nhttps://backup.ttvnw.net/clean42.ts';
+
+    const fetchMock = async (input, init) => {
+        const url = typeof input === 'string' ? input : input.url;
+        if (url === 'https://gql.twitch.tv/gql') {
+            const body = JSON.parse(init.body);
+            if (body.variables && body.variables.playerType === 'popout') {
+                return new Response(
+                    JSON.stringify({
+                        data: {
+                            streamPlaybackAccessToken: {
+                                value: 'secret-token-value',
+                                signature: 'secret-sig-value'
+                            }
+                        }
+                    }),
+                    { status: 200 }
+                );
+            }
+            return new Response('nope', { status: 403 });
+        }
+        if (url.startsWith('https://usher.ttvnw.net/api/channel/hls/synctest.m3u8')) {
+            if (url.includes('player_type=site')) {
+                return new Response(primaryMaster, { status: 200 });
+            }
+            return new Response(backupMaster, { status: 200 });
+        }
+        if (url === 'https://video-weaver.ttvnw.net/sync/1080.m3u8') {
+            return new Response(adMedia, { status: 200 });
+        }
+        if (url === 'https://backup.ttvnw.net/sync-720.m3u8') {
+            return new Response(cleanBackupMedia, { status: 200 });
+        }
+        return new Response('404', { status: 404 });
+    };
+
+    const harness = createWindowHarness({ fetchImpl: fetchMock });
+    const worker = new harness.win.Worker('https://static.twitchcdn.net/assets/amazon-ivs-wasmworker.min.js');
+    const { workerGlobal } = await harness.bootWorkerInstance(worker, fetchMock, { deepProtoOnMessage: true });
+
+    // Verify deep prototype-chain onmessage still isolates internal messages
+    const seenWorkerMsgs = [];
+    workerGlobal.onmessage = (e) => seenWorkerMsgs.push(e.data);
+    worker.postMessage({ __twitchAdStrip: true, type: 'UPDATE_CHANNEL', channel: 'synctest' });
+    worker.postMessage({ type: 'PLAYER_INIT' });
+    assert.deepEqual(seenWorkerMsgs, [{ type: 'PLAYER_INIT' }]);
+
+    // Fetch master playlist on MAIN THREAD (window.fetch) -> must sync streamInfos to worker
+    await harness.win.fetch('https://usher.ttvnw.net/api/channel/hls/synctest.m3u8?player_type=site&token=priv&sig=priv');
+
+    // Fetch media playlist inside WORKER -> should immediately swap via Tier 1 using synced streamInfos
+    const workerMediaRes = await workerGlobal.fetch('https://video-weaver.ttvnw.net/sync/1080.m3u8');
+    const workerMediaText = await workerMediaRes.text();
+    assert.ok(workerMediaText.includes('https://backup.ttvnw.net/clean42.ts'));
+
+    // Verify debug trace contains channel & events without leaking tokens/signatures/secrets
+    const dbgJson = JSON.stringify(harness.win.__twitchAdStripDebug);
+    assert.equal(harness.win.__twitchAdStripDebug.lastChannel, 'synctest');
+    assert.equal(harness.win.__twitchAdStripDebug.lastStatus.state, 'blocking');
+    assert.equal(harness.win.__twitchAdStripDebug.lastStatus.playerType, 'popout');
+    assert.ok(!dbgJson.includes('secret-token-value'));
+    assert.ok(!dbgJson.includes('secret-sig-value'));
 });
