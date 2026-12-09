@@ -181,7 +181,14 @@
                 backupSearchPromise: null,
                 inAdBreak: existing ? existing.inAdBreak : false,
                 hasSeenCleanLive: existing ? existing.hasSeenCleanLive : false,
-                cleanPollStreak: existing ? existing.cleanPollStreak : 0
+                cleanPollStreak: existing ? existing.cleanPollStreak : 0,
+                activeSourceId: existing ? existing.activeSourceId : '',
+                backupSessionSeq: existing ? existing.backupSessionSeq : 0,
+                boundarySegmentUri: existing ? existing.boundarySegmentUri : null,
+                committedDiscontinuityOffset: existing ? existing.committedDiscontinuityOffset : 0,
+                lastServedSeq: existing ? existing.lastServedSeq : -1,
+                lastServedEndSeq: existing ? existing.lastServedEndSeq : -1,
+                sourceSeqOffsets: existing ? existing.sourceSeqOffsets : Object.create(null)
             };
             setBoundedMap(streamInfos, info.channelName, info, config.maxCachedChannels);
             for (let i = 0; i < variants.length; i++) {
@@ -1043,23 +1050,175 @@
             }
             return token;
         }
-        async function fetchBackupMaster(channelName, profile, accessToken, baseUsherParams) {
+        function getBackupSupportedCodecs(targetCodecFamily, baseUsherParams) {
+            if (targetCodecFamily === 'avc') {
+                return 'h264';
+            }
+            if (targetCodecFamily === 'hevc') {
+                return 'h265,h264';
+            }
+            if (targetCodecFamily === 'av01') {
+                return 'av1,h264';
+            }
+            const baseCodecs =
+                baseUsherParams && typeof baseUsherParams.get === 'function'
+                    ? baseUsherParams.get('supported_codecs')
+                    : '';
+            return baseCodecs || 'h264';
+        }
+        function applySourceContinuity(m3u8Text, info, sourceId) {
+            const rawStr = String(m3u8Text || '');
+            const lines = rawStr.replace(/\r\n/g, '\n').split('\n');
+            while (lines.length > 0 && lines[lines.length - 1] === '') {
+                lines.pop();
+            }
+            let rawSeq = 0;
+            let mediaSeqIdx = -1;
+            let rawDiscSeq = 0;
+            let discSeqIdx = -1;
+            let extm3uIdx = -1;
+            const segments = [];
+            let segStartIdx = -1;
+            let sawSegmentArea = false;
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i].trim();
+                if (!line) {
+                    continue;
+                }
+                if (line === '#EXTM3U') {
+                    extm3uIdx = i;
+                    continue;
+                }
+                if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+                    mediaSeqIdx = i;
+                    rawSeq = parseInt(line.slice('#EXT-X-MEDIA-SEQUENCE:'.length), 10) || 0;
+                    continue;
+                }
+                if (line.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:')) {
+                    discSeqIdx = i;
+                    rawDiscSeq = parseInt(line.slice('#EXT-X-DISCONTINUITY-SEQUENCE:'.length), 10) || 0;
+                    continue;
+                }
+                if (
+                    line.startsWith('#EXT-X-TWITCH-PREFETCH:') ||
+                    line.startsWith('#EXT-X-PRELOAD-HINT:') ||
+                    line === '#EXT-X-ENDLIST'
+                ) {
+                    continue;
+                }
+                const isSegmentTag =
+                    line.startsWith('#EXTINF:') ||
+                    line.startsWith('#EXT-X-PROGRAM-DATE-TIME:') ||
+                    line === '#EXT-X-DISCONTINUITY' ||
+                    line.startsWith('#EXT-X-MAP:') ||
+                    line.startsWith('#EXT-X-KEY:') ||
+                    line.startsWith('#EXT-X-PART:');
+                if (!sawSegmentArea && line.startsWith('#') && !isSegmentTag) {
+                    continue;
+                }
+                sawSegmentArea = true;
+                if (segStartIdx === -1) {
+                    segStartIdx = i;
+                }
+                if (!line.startsWith('#')) {
+                    segments.push({
+                        startTagIdx: segStartIdx,
+                        uriIdx: i,
+                        uri: line
+                    });
+                    segStartIdx = -1;
+                }
+            }
+            const firstSegmentUri = segments.length > 0 ? segments[0].uri : null;
+            if (info.activeSourceId && info.activeSourceId !== sourceId) {
+                if (info.boundarySegmentUri) {
+                    info.committedDiscontinuityOffset++;
+                    info.boundarySegmentUri = null;
+                }
+                if (firstSegmentUri) {
+                    info.boundarySegmentUri = firstSegmentUri;
+                }
+                const hasExisting = Object.prototype.hasOwnProperty.call(info.sourceSeqOffsets, sourceId);
+                const existingOffset = hasExisting ? info.sourceSeqOffsets[sourceId] : 0;
+                if (!hasExisting || (info.lastServedSeq >= 0 && rawSeq + existingOffset < info.lastServedSeq)) {
+                    if (info.lastServedSeq >= 0 && rawSeq + existingOffset < info.lastServedSeq) {
+                        const targetSeq = Math.max(info.lastServedEndSeq + 1, info.lastServedSeq + 1);
+                        info.sourceSeqOffsets[sourceId] = targetSeq - rawSeq;
+                    } else {
+                        info.sourceSeqOffsets[sourceId] = existingOffset;
+                    }
+                }
+            } else if (!info.activeSourceId) {
+                info.sourceSeqOffsets[sourceId] = 0;
+            }
+            info.activeSourceId = sourceId;
+            const offset = Object.prototype.hasOwnProperty.call(info.sourceSeqOffsets, sourceId)
+                ? info.sourceSeqOffsets[sourceId]
+                : 0;
+            const effectiveSeq = rawSeq + offset;
+            let boundaryIdx = -1;
+            if (info.boundarySegmentUri) {
+                for (let i = 0; i < segments.length; i++) {
+                    if (segments[i].uri === info.boundarySegmentUri) {
+                        boundaryIdx = i;
+                        break;
+                    }
+                }
+                if (boundaryIdx === -1) {
+                    info.committedDiscontinuityOffset++;
+                    info.boundarySegmentUri = null;
+                }
+            }
+            let modified = false;
+            if (offset !== 0 && mediaSeqIdx !== -1) {
+                lines[mediaSeqIdx] = '#EXT-X-MEDIA-SEQUENCE:' + effectiveSeq;
+                modified = true;
+            }
+            if (info.committedDiscontinuityOffset > 0) {
+                if (discSeqIdx !== -1) {
+                    lines[discSeqIdx] = '#EXT-X-DISCONTINUITY-SEQUENCE:' + (rawDiscSeq + info.committedDiscontinuityOffset);
+                    modified = true;
+                } else {
+                    const insertAt = extm3uIdx !== -1 ? extm3uIdx + 1 : 0;
+                    lines.splice(insertAt, 0, '#EXT-X-DISCONTINUITY-SEQUENCE:' + info.committedDiscontinuityOffset);
+                    if (boundaryIdx !== -1 && segments[boundaryIdx].startTagIdx >= insertAt) {
+                        segments[boundaryIdx].startTagIdx++;
+                    }
+                    modified = true;
+                }
+            }
+            if (boundaryIdx !== -1) {
+                const insertPos = segments[boundaryIdx].startTagIdx;
+                const alreadyHasDisc =
+                    lines[insertPos] === '#EXT-X-DISCONTINUITY' ||
+                    (insertPos > 0 && lines[insertPos - 1] === '#EXT-X-DISCONTINUITY');
+                if (!alreadyHasDisc) {
+                    lines.splice(insertPos, 0, '#EXT-X-DISCONTINUITY');
+                    modified = true;
+                }
+            }
+            info.lastServedSeq = effectiveSeq;
+            info.lastServedEndSeq = effectiveSeq + Math.max(0, segments.length - 1);
+            return {
+                text: modified ? lines.join('\n') + '\n' : rawStr,
+                modified: modified,
+                rawSeq: rawSeq,
+                effectiveSeq: effectiveSeq
+            };
+        }
+        async function fetchBackupMaster(channelName, profile, accessToken, baseUsherParams, targetCodecFamily) {
             const profileKey = getProfileKey(profile);
             const url = new URL(
                 'https://usher.ttvnw.net/api/channel/hls/' + encodeURIComponent(channelName) + '.m3u8'
             );
-            const supportedCodecs =
-                baseUsherParams && typeof baseUsherParams.get === 'function'
-                    ? baseUsherParams.get('supported_codecs')
-                    : '';
             url.searchParams.set('allow_source', 'true');
             url.searchParams.set('allow_audio_only', 'true');
-            url.searchParams.set('fast_bread', 'true');
+            url.searchParams.set('fast_bread', 'false');
             url.searchParams.set('player_backend', 'mediaplayer');
             url.searchParams.set('playlist_include_framerate', 'true');
             url.searchParams.set('reassignments_supported', 'true');
             url.searchParams.set('cdm', 'wv');
-            url.searchParams.set('supported_codecs', supportedCodecs || 'av1,h265,h264');
+            url.searchParams.set('supported_codecs', getBackupSupportedCodecs(targetCodecFamily, baseUsherParams));
             url.searchParams.set('p', String(Math.floor(Math.random() * 9999999)));
             url.searchParams.set('platform', profile.platform || 'web');
             url.searchParams.set('player_type', profile.playerType);
@@ -1140,13 +1299,16 @@
                 const cleanedText = primaryAttempt.parsed.hadAdTags
                     ? stripAdsFromM3U8(primaryAttempt.rawText).text
                     : primaryAttempt.rawText;
+                const noPrefetchText = stripPrefetchLines(cleanedText);
                 return {
                     clean: true,
                     partial: false,
-                    text: resolvePlaylistUrls(cleanedText, primaryAttempt.resUrl),
+                    text: resolvePlaylistUrls(noPrefetchText, primaryAttempt.resUrl),
                     playerType: profileKey,
                     qualityLabel: formatVariantLabel(primaryAttempt.variant),
+                    backupCodec: primaryAttempt.variant.codecFamily || '',
                     codecMismatch: primaryAttempt.codecMismatch,
+                    sourceId: backupEntry.sourceId || '',
                     adSegmentCount: 0,
                     liveSegmentCount: primaryAttempt.parsed.liveSegmentCount
                 };
@@ -1167,13 +1329,16 @@
                         const cleanedLow = lowAttempt.parsed.hadAdTags
                             ? stripAdsFromM3U8(lowAttempt.rawText).text
                             : lowAttempt.rawText;
+                        const noPrefetchLow = stripPrefetchLines(cleanedLow);
                         return {
                             clean: true,
                             partial: false,
-                            text: resolvePlaylistUrls(cleanedLow, lowAttempt.resUrl),
+                            text: resolvePlaylistUrls(noPrefetchLow, lowAttempt.resUrl),
                             playerType: profileKey,
                             qualityLabel: formatVariantLabel(lowAttempt.variant),
+                            backupCodec: lowAttempt.variant.codecFamily || '',
                             codecMismatch: lowAttempt.codecMismatch,
+                            sourceId: backupEntry.sourceId || '',
                             adSegmentCount: 0,
                             liveSegmentCount: lowAttempt.parsed.liveSegmentCount
                         };
@@ -1208,14 +1373,16 @@
                 liveCount: liveCount
             });
             if (bestPartial) {
-                const strippedPartial = stripAdsFromM3U8(bestPartial.rawText).text;
+                const strippedPartial = stripPrefetchLines(stripAdsFromM3U8(bestPartial.rawText).text);
                 return {
                     clean: false,
                     partial: true,
                     text: resolvePlaylistUrls(strippedPartial, bestPartial.resUrl),
                     playerType: profileKey,
                     qualityLabel: formatVariantLabel(bestPartial.variant),
+                    backupCodec: bestPartial.variant.codecFamily || '',
                     codecMismatch: bestPartial.codecMismatch,
+                    sourceId: '',
                     adSegmentCount: bestPartial.parsed.adSegmentCount,
                     liveSegmentCount: bestPartial.parsed.liveSegmentCount
                 };
@@ -1269,6 +1436,7 @@
                     order.push(prof);
                 }
             }
+            const targetCodecFamily = targetVariant ? targetVariant.codecFamily : '';
             info.backupSearchPromise = (async function() {
                 let bestPartialResult = null;
                 for (let i = 0; i < order.length; i++) {
@@ -1284,7 +1452,8 @@
                             info.channelName,
                             profile,
                             token,
-                            info.usherParams
+                            info.usherParams,
+                            targetCodecFamily
                         );
                         if (!master) {
                             continue;
@@ -1293,6 +1462,7 @@
                             profileKey: profileKey,
                             profile: profile,
                             variants: master.variants,
+                            sourceId: 'backup:' + (++info.backupSessionSeq),
                             expiresAt: Date.now() + config.backupTokenTtlMs
                         };
                         const testMedia = await fetchCleanMediaFromBackup(candidate, targetVariant);
@@ -1318,6 +1488,7 @@
                             testMedia.partial &&
                             (!bestPartialResult || testMedia.liveSegmentCount > bestPartialResult.liveSegmentCount)
                         ) {
+                            testMedia.sourceId = 'backup:partial:' + (++info.backupSessionSeq);
                             bestPartialResult = testMedia;
                         }
                     } catch (err) {
@@ -1451,7 +1622,14 @@
                         backupSearchPromise: null,
                         inAdBreak: false,
                         hasSeenCleanLive: false,
-                        cleanPollStreak: 0
+                        cleanPollStreak: 0,
+                        activeSourceId: '',
+                        backupSessionSeq: 0,
+                        boundarySegmentUri: null,
+                        committedDiscontinuityOffset: 0,
+                        lastServedSeq: -1,
+                        lastServedEndSeq: -1,
+                        sourceSeqOffsets: Object.create(null)
                     };
                     setBoundedMap(streamInfos, info.channelName, info, config.maxCachedChannels);
                     for (let i = 0; i < variants.length; i++) {
@@ -1514,7 +1692,14 @@
                                 backupSearchPromise: null,
                                 inAdBreak: false,
                                 hasSeenCleanLive: false,
-                                cleanPollStreak: 0
+                                cleanPollStreak: 0,
+                                activeSourceId: '',
+                                backupSessionSeq: 0,
+                                boundarySegmentUri: null,
+                                committedDiscontinuityOffset: 0,
+                                lastServedSeq: -1,
+                                lastServedEndSeq: -1,
+                                sourceSeqOffsets: Object.create(null)
                             };
                             setBoundedMap(streamInfos, info.channelName, info, config.maxCachedChannels);
                         }
@@ -1527,6 +1712,15 @@
                             if (response.url && response.url !== urlStr) {
                                 setBoundedMap(lastLivePlaylistsByUrl, response.url, cleanSnap, 64);
                             }
+                        }
+                        let finalCleanText = rawText;
+                        let cleanContModified = false;
+                        let primarySeq = -1;
+                        if (info && !parsed.isVod) {
+                            const cont = applySourceContinuity(rawText, info, 'primary');
+                            finalCleanText = cont.text;
+                            cleanContModified = cont.modified;
+                            primarySeq = cont.effectiveSeq;
                         }
                         if (info) {
                             if (detection.hasLiveSegments) {
@@ -1541,18 +1735,29 @@
                                     emitStatus({
                                         state: 'clean',
                                         recoveredFromAd: true,
+                                        primarySeq: primarySeq,
                                         channel: info.channelName,
                                         isHevc: info.hevcDetected
                                     });
                                 }
                             }
                         }
+                        if (cleanContModified) {
+                            return buildModifiedResponse(response, urlStr, finalCleanText);
+                        }
                         return response;
                     }
                     if (!detection.hasAdSegments && detection.hasAdTags) {
                         const strippedTagsOnly = stripAdsFromM3U8(rawText);
+                        let finalTagsText = strippedTagsOnly.text;
+                        let primarySeq = -1;
+                        if (info && !parsed.isVod) {
+                            const cont = applySourceContinuity(strippedTagsOnly.text, info, 'primary');
+                            finalTagsText = cont.text;
+                            primarySeq = cont.effectiveSeq;
+                        }
                         if (!parsed.isVod && strippedTagsOnly.keptCount > 0) {
-                            const tagsSnap = stripPrefetchLines(strippedTagsOnly.text);
+                            const tagsSnap = stripPrefetchLines(finalTagsText);
                             setBoundedMap(lastLivePlaylistsByUrl, urlStr, tagsSnap, 64);
                             if (response.url && response.url !== urlStr) {
                                 setBoundedMap(lastLivePlaylistsByUrl, response.url, tagsSnap, 64);
@@ -1567,12 +1772,13 @@
                                 emitStatus({
                                     state: 'clean',
                                     recoveredFromAd: true,
+                                    primarySeq: primarySeq,
                                     channel: info.channelName,
                                     isHevc: info.hevcDetected
                                 });
                             }
                         }
-                        return buildModifiedResponse(response, urlStr, strippedTagsOnly.text);
+                        return buildModifiedResponse(response, urlStr, finalTagsText);
                     }
                     if (info) {
                         info.inAdBreak = true;
@@ -1581,20 +1787,32 @@
                     if (config.useBackupStreams && info && !info.isVod) {
                         const backup = await getCleanBackupPlaylist(info, targetVariant, parsed.liveSegmentCount);
                         if (backup) {
+                            const primarySeqMatch = rawText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
+                            const rawPrimarySeq = primarySeqMatch ? parseInt(primarySeqMatch[1], 10) : -1;
+                            const backupSourceId = backup.sourceId || ('backup:' + info.backupSessionSeq);
+                            const backupCont = applySourceContinuity(backup.text, info, backupSourceId);
                             emitStatus({
                                 state: 'blocking',
                                 playerType: backup.playerType,
                                 qualityLabel: backup.qualityLabel,
+                                primaryCodec: targetVariant ? targetVariant.codecFamily : '',
+                                backupCodec: backup.backupCodec || '',
                                 codecMismatch: backup.codecMismatch,
+                                primarySeq: rawPrimarySeq,
+                                backupSeq: backupCont.effectiveSeq,
                                 channel: info.channelName,
                                 isHevc: info.hevcDetected
                             });
-                            return buildModifiedResponse(response, urlStr, backup.text);
+                            return buildModifiedResponse(response, urlStr, backupCont.text);
                         }
                     }
                     const stripped = stripAdsFromM3U8(rawText);
+                    let finalStrippedText = stripped.text;
+                    if (info && !parsed.isVod && stripped.keptCount > 0) {
+                        finalStrippedText = applySourceContinuity(stripped.text, info, 'primary').text;
+                    }
                     if (!parsed.isVod && stripped.keptCount > 0) {
-                        const liveSnap = stripPrefetchLines(stripped.text);
+                        const liveSnap = stripPrefetchLines(finalStrippedText);
                         setBoundedMap(lastLivePlaylistsByUrl, urlStr, liveSnap, 64);
                         if (response.url && response.url !== urlStr) {
                             setBoundedMap(lastLivePlaylistsByUrl, response.url, liveSnap, 64);
@@ -1624,7 +1842,7 @@
                         channel: info ? info.channelName : '',
                         isHevc: info ? info.hevcDetected : false
                     });
-                    return buildModifiedResponse(response, urlStr, stripped.text);
+                    return buildModifiedResponse(response, urlStr, finalStrippedText);
                 } catch (err) {
                     logDebug('Media playlist fail-open:', err && err.message);
                     return response;
@@ -1961,6 +2179,11 @@
             channel: status.channel || '',
             playerType: status.playerType || '',
             qualityLabel: status.qualityLabel || '',
+            primaryCodec: status.primaryCodec || '',
+            backupCodec: status.backupCodec || '',
+            codecMismatch: Boolean(status.codecMismatch),
+            primarySeq: typeof status.primarySeq === 'number' ? status.primarySeq : -1,
+            backupSeq: typeof status.backupSeq === 'number' ? status.backupSeq : -1,
             strippedCount: status.strippedCount || 0,
             keptCount: status.keptCount || 0,
             heldLastLive: Boolean(status.heldLastLive)
