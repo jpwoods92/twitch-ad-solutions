@@ -18,6 +18,7 @@ function substituteUboArgs(source, args = []) {
 
 function createMockDom() {
     const elements = [];
+    let rootEl = null;
     const container = {
         children: [],
         appendChild(el) {
@@ -29,6 +30,9 @@ function createMockDom() {
         body: container,
         container,
         elements,
+        setRootElement(el) {
+            rootEl = el;
+        },
         createElement(tag) {
             const el = {
                 tagName: tag.toUpperCase(),
@@ -44,6 +48,9 @@ function createMockDom() {
             return el;
         },
         querySelector(selector) {
+            if (selector === '#root') {
+                return rootEl;
+            }
             if (selector === '.video-player__container') {
                 return container;
             }
@@ -52,7 +59,7 @@ function createMockDom() {
     };
 }
 
-function createWindowHarness({ fetchImpl, xhrImpl, args = [], useSubstitutedArgs = false } = {}) {
+function createWindowHarness({ fetchImpl, xhrImpl, nowRef, args = [], useSubstitutedArgs = false } = {}) {
     const blobs = new Map();
     const revokedUrls = [];
     let blobSeq = 0;
@@ -147,6 +154,14 @@ function createWindowHarness({ fetchImpl, xhrImpl, args = [], useSubstitutedArgs
         return t;
     };
 
+    const MockDate = nowRef
+        ? class extends Date {
+            static now() {
+                return nowRef.value;
+            }
+        }
+        : Date;
+
     const winContext = {
         location: { href: 'https://www.twitch.tv/testchannel' },
         document: documentMock,
@@ -173,7 +188,7 @@ function createWindowHarness({ fetchImpl, xhrImpl, args = [], useSubstitutedArgs
         Promise,
         Symbol,
         Object,
-        Date,
+        Date: MockDate,
         Math,
         JSON,
         Number,
@@ -805,10 +820,13 @@ test('7. Tier 1 backup swap lifecycle, deduplication, cooldown, and recovery', a
     assert.ok((await r3.text()).includes('https://backup.ttvnw.net/chunk77.ts'));
     assert.equal(gqlCallCount, 2);
 
-    // Primary returns to clean -> drops activeBackup, hides banner
+    // Primary returns to clean -> cleanPollsRequired=2 clears activeBackup and hides banner on 2nd clean poll
     adActive = false;
-    const r4 = await harness.win.fetch('https://video-weaver.ttvnw.net/primary/1080.m3u8');
-    assert.ok((await r4.text()).includes('https://video-edge.ttvnw.net/live20.ts'));
+    const r4a = await harness.win.fetch('https://video-weaver.ttvnw.net/primary/1080.m3u8');
+    assert.ok((await r4a.text()).includes('https://video-edge.ttvnw.net/live20.ts'));
+    assert.equal(bannerEl.style.display, 'block', 'Banner stays until cleanPollsRequired=2 is reached');
+    const r4b = await harness.win.fetch('https://video-weaver.ttvnw.net/primary/1080.m3u8');
+    assert.ok((await r4b.text()).includes('https://video-edge.ttvnw.net/live20.ts'));
     assert.equal(bannerEl.style.display, 'none');
 
     // Second ad break prioritizes lastWorkingProfile ('popout') first!
@@ -1326,184 +1344,271 @@ test('13. Holds last non-empty live playlist when mid-roll strips to 0 segments 
     assert.ok(!p3.includes('#EXT-X-ENDLIST'));
     assert.equal(harness.win.__twitchAdStripDebug.lastStatus.heldLastLive, true);
 
-    // Poll 4: live resumes cleanly and transitions back to clean
-    const p4 = await (await harness.win.fetch('https://video-weaver.ttvnw.net/hold/live.m3u8')).text();
-    assert.ok(p4.includes('104.ts'));
-    assert.ok(p4.includes('105.ts'));
+    // Poll 4: live resumes cleanly and transitions back to clean after cleanPollsRequired=2
+    const p4a = await (await harness.win.fetch('https://video-weaver.ttvnw.net/hold/live.m3u8')).text();
+    assert.ok(p4a.includes('104.ts'));
+    assert.ok(p4a.includes('105.ts'));
+    mediaSequence.push(poll4Recovered);
+    const p4b = await (await harness.win.fetch('https://video-weaver.ttvnw.net/hold/live.m3u8')).text();
+    assert.ok(p4b.includes('104.ts'));
     assert.equal(harness.win.__twitchAdStripDebug.lastStatus.state, 'clean');
 });
 
-test('14. RFC 8216 discontinuity & monotonic MEDIA-SEQUENCE continuity across primary -> backup -> primary switches', async () => {
+test('14. Backup Usher params, untouched primary recovery, and mid-break activeBackup stability with brief partial ads', async () => {
     const primaryMaster = [
         '#EXTM3U',
         '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60',
-        'https://video-weaver.ttvnw.net/cont/primary-1080.m3u8'
+        'https://video-weaver.ttvnw.net/stab/primary-1080.m3u8'
     ].join('\n');
 
     const backupMaster = [
         '#EXTM3U',
         '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60',
-        'https://backup.ttvnw.net/cont/backup-1080.m3u8'
+        'https://backup.ttvnw.net/stab/backup-1080.m3u8'
     ].join('\n');
 
-    const primaryPolls = [
-        // Poll 1: clean primary
-        [
-            '#EXTM3U',
-            '#EXT-X-VERSION:3',
-            '#EXT-X-TARGETDURATION:2',
-            '#EXT-X-MEDIA-SEQUENCE:500',
-            '#EXT-X-DISCONTINUITY-SEQUENCE:0',
-            '#EXTINF:2.0,live',
-            'https://video-edge.ttvnw.net/p500.ts',
-            '#EXTINF:2.0,live',
-            'https://video-edge.ttvnw.net/p501.ts'
-        ].join('\n'),
-        // Poll 2: ad on primary -> triggers backup switch
-        [
-            '#EXTM3U',
-            '#EXT-X-VERSION:3',
-            '#EXT-X-TARGETDURATION:2',
-            '#EXT-X-MEDIA-SEQUENCE:502',
-            '#EXT-X-DISCONTINUITY-SEQUENCE:0',
-            '#EXTINF:2.0,Amazon|1',
-            'https://stitched-ad.example/ad502.ts'
-        ].join('\n'),
-        // Poll 3: ad still on primary -> uses same backup
-        [
-            '#EXTM3U',
-            '#EXT-X-VERSION:3',
-            '#EXT-X-TARGETDURATION:2',
-            '#EXT-X-MEDIA-SEQUENCE:503',
-            '#EXT-X-DISCONTINUITY-SEQUENCE:0',
-            '#EXTINF:2.0,Amazon|1',
-            'https://stitched-ad.example/ad503.ts'
-        ].join('\n'),
-        // Poll 4: primary recovers
-        [
-            '#EXTM3U',
-            '#EXT-X-VERSION:3',
-            '#EXT-X-TARGETDURATION:2',
-            '#EXT-X-MEDIA-SEQUENCE:520',
-            '#EXT-X-DISCONTINUITY-SEQUENCE:0',
-            '#EXTINF:2.0,live',
-            'https://video-edge.ttvnw.net/p520.ts',
-            '#EXTINF:2.0,live',
-            'https://video-edge.ttvnw.net/p521.ts'
-        ].join('\n'),
-        // Poll 5: primary continues and p520.ts slid off
-        [
-            '#EXTM3U',
-            '#EXT-X-VERSION:3',
-            '#EXT-X-TARGETDURATION:2',
-            '#EXT-X-MEDIA-SEQUENCE:521',
-            '#EXT-X-DISCONTINUITY-SEQUENCE:0',
-            '#EXTINF:2.0,live',
-            'https://video-edge.ttvnw.net/p521.ts',
-            '#EXTINF:2.0,live',
-            'https://video-edge.ttvnw.net/p522.ts'
-        ].join('\n')
-    ];
+    const primaryClean1 = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-TARGETDURATION:2',
+        '#EXT-X-MEDIA-SEQUENCE:500',
+        '#EXT-X-DISCONTINUITY-SEQUENCE:0',
+        '#EXTINF:2.0,live',
+        'https://video-edge.ttvnw.net/p500.ts'
+    ].join('\n');
 
-    const backupPolls = [
-        // Poll 2 backup (raw seq 10, with prefetch)
-        [
-            '#EXTM3U',
-            '#EXT-X-VERSION:3',
-            '#EXT-X-TARGETDURATION:2',
-            '#EXT-X-MEDIA-SEQUENCE:10',
-            '#EXT-X-DISCONTINUITY-SEQUENCE:0',
-            '#EXTINF:2.0,live',
-            'b10.ts',
-            '#EXTINF:2.0,live',
-            'b11.ts',
-            '#EXT-X-TWITCH-PREFETCH:b12.ts'
-        ].join('\n'),
-        // Poll 3 backup (raw seq 11, b10.ts slid off)
-        [
-            '#EXTM3U',
-            '#EXT-X-VERSION:3',
-            '#EXT-X-TARGETDURATION:2',
-            '#EXT-X-MEDIA-SEQUENCE:11',
-            '#EXT-X-DISCONTINUITY-SEQUENCE:0',
-            '#EXTINF:2.0,live',
-            'b11.ts',
-            '#EXTINF:2.0,live',
-            'b12.ts'
-        ].join('\n')
-    ];
+    const primaryAd = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-TARGETDURATION:2',
+        '#EXT-X-MEDIA-SEQUENCE:502',
+        '#EXT-X-DISCONTINUITY-SEQUENCE:0',
+        '#EXTINF:2.0,Amazon|1',
+        'https://stitched-ad.example/ad502.ts'
+    ].join('\n');
 
-    let pIdx = 0;
-    let bIdx = 0;
+    const primaryRecovered = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-TARGETDURATION:2',
+        '#EXT-X-MEDIA-SEQUENCE:520',
+        '#EXT-X-DISCONTINUITY-SEQUENCE:2',
+        '#EXTINF:2.0,live',
+        'https://video-edge.ttvnw.net/p520.ts'
+    ].join('\n');
+
+    const backupClean = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-TARGETDURATION:2',
+        '#EXT-X-MEDIA-SEQUENCE:10',
+        '#EXTINF:2.0,live',
+        'b10.ts',
+        '#EXTINF:2.0,live',
+        'b11.ts',
+        '#EXT-X-TWITCH-PREFETCH:prefetch12.ts'
+    ].join('\n');
+
+    const backupPartialLines = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-TARGETDURATION:2',
+        '#EXT-X-MEDIA-SEQUENCE:12'
+    ];
+    for (let i = 0; i < 14; i++) {
+        backupPartialLines.push('#EXTINF:2.0,live', `b${12 + i}.ts`);
+    }
+    for (let i = 0; i < 3; i++) {
+        backupPartialLines.push('#EXTINF:2.0,Amazon|1', `https://stitched-ad.example/bad${i}.ts`);
+    }
+    const backupPartial = backupPartialLines.join('\n');
+
+    let gqlCount = 0;
     let backupUsherUrl = '';
-    const rawPoll1Response = new Response(primaryPolls[0], { status: 200 });
+    let primaryPhase = 'clean1';
+    let backupPhase = 'clean';
+    const rawCleanResponse = new Response(primaryClean1, { status: 200 });
+    const rawRecoveredResponse1 = new Response(primaryRecovered, { status: 200 });
+    const rawRecoveredResponse2 = new Response(primaryRecovered, { status: 200 });
+    let recoveredCount = 0;
 
     const harness = createWindowHarness({
         fetchImpl: async (input) => {
             const url = typeof input === 'string' ? input : input.url;
             if (url === 'https://gql.twitch.tv/gql') {
+                gqlCount++;
                 return new Response(
-                    JSON.stringify({
-                        data: { streamPlaybackAccessToken: { value: 'v', signature: 's' } }
-                    }),
+                    JSON.stringify({ data: { streamPlaybackAccessToken: { value: 'v', signature: 's' } } }),
                     { status: 200 }
                 );
             }
-            if (url.startsWith('https://usher.ttvnw.net/api/channel/hls/conttest.m3u8')) {
+            if (url.startsWith('https://usher.ttvnw.net/api/channel/hls/stabtest.m3u8')) {
                 if (url.includes('token=primary')) {
                     return new Response(primaryMaster, { status: 200 });
                 }
                 backupUsherUrl = url;
                 return new Response(backupMaster, { status: 200 });
             }
-            if (url === 'https://video-weaver.ttvnw.net/cont/primary-1080.m3u8') {
-                const idx = pIdx++;
-                if (idx === 0) {
-                    return rawPoll1Response;
-                }
-                return new Response(primaryPolls[idx], { status: 200 });
+            if (url === 'https://video-weaver.ttvnw.net/stab/primary-1080.m3u8') {
+                if (primaryPhase === 'clean1') return rawCleanResponse;
+                if (primaryPhase === 'ad') return new Response(primaryAd, { status: 200 });
+                return recoveredCount++ === 0 ? rawRecoveredResponse1 : rawRecoveredResponse2;
             }
-            if (url === 'https://backup.ttvnw.net/cont/backup-1080.m3u8') {
-                return new Response(backupPolls[bIdx++], { status: 200 });
+            if (url === 'https://backup.ttvnw.net/stab/backup-1080.m3u8') {
+                return new Response(backupPhase === 'clean' ? backupClean : backupPartial, { status: 200 });
             }
             return new Response('404', { status: 404 });
         }
     });
 
-    await harness.win.fetch('https://usher.ttvnw.net/api/channel/hls/conttest.m3u8?player_type=site&token=primary&sig=s');
+    await harness.win.fetch('https://usher.ttvnw.net/api/channel/hls/stabtest.m3u8?player_type=site&token=primary&sig=s');
 
-    // Poll 1: clean primary returns exact original Response
-    const r1 = await harness.win.fetch('https://video-weaver.ttvnw.net/cont/primary-1080.m3u8');
-    assert.equal(r1, rawPoll1Response, 'Initial clean primary playlist must return untouched original Response');
+    // Poll 1: clean primary returns untouched Response
+    assert.equal(await harness.win.fetch('https://video-weaver.ttvnw.net/stab/primary-1080.m3u8'), rawCleanResponse);
 
-    // Poll 2: swaps to backup with rebased MEDIA-SEQUENCE:502, EXT-X-DISCONTINUITY before b10.ts, fast_bread=false, supported_codecs=h264
-    const r2 = await harness.win.fetch('https://video-weaver.ttvnw.net/cont/primary-1080.m3u8');
-    const t2 = await r2.text();
-    assert.ok(backupUsherUrl.includes('fast_bread=false'), 'Backup Usher request must set fast_bread=false');
-    assert.ok(backupUsherUrl.includes('supported_codecs=h264'), 'Backup Usher request must lock supported_codecs to h264');
-    assert.ok(!t2.includes('b12.ts'), 'Backup playlist must strip EXT-X-TWITCH-PREFETCH');
-    assert.ok(t2.includes('#EXT-X-MEDIA-SEQUENCE:502'), 'Backup seq 10 must rebase to 502');
-    assert.ok(t2.includes('#EXT-X-DISCONTINUITY-SEQUENCE:0'));
-    assert.ok(t2.includes('#EXT-X-DISCONTINUITY\n#EXTINF:2.0,live\nhttps://backup.ttvnw.net/cont/b10.ts'));
+    // Poll 2: ad -> swaps to clean backup with fast_bread=false, supported_codecs=h264, stripped prefetch
+    primaryPhase = 'ad';
+    const b1Text = await (await harness.win.fetch('https://video-weaver.ttvnw.net/stab/primary-1080.m3u8')).text();
+    assert.ok(backupUsherUrl.includes('fast_bread=false'));
+    assert.ok(backupUsherUrl.includes('supported_codecs=h264'));
+    assert.ok(!b1Text.includes('prefetch12.ts'));
+    assert.ok(b1Text.includes('https://backup.ttvnw.net/stab/b10.ts'));
+    assert.equal(gqlCount, 1);
 
-    // Poll 3: b10.ts slid off -> DISCONTINUITY-SEQUENCE increments to 1, no EXT-X-DISCONTINUITY tag, MEDIA-SEQUENCE:503
-    const r3 = await harness.win.fetch('https://video-weaver.ttvnw.net/cont/primary-1080.m3u8');
-    const t3 = await r3.text();
-    assert.ok(t3.includes('#EXT-X-MEDIA-SEQUENCE:503'));
-    assert.ok(t3.includes('#EXT-X-DISCONTINUITY-SEQUENCE:1'));
-    assert.ok(!t3.includes('#EXT-X-DISCONTINUITY\n'));
+    // Poll 3: cached activeBackup briefly has 3 ad segments + 14 live segments -> strips the 3 ads & keeps SAME activeBackup (no extra GQL call!)
+    backupPhase = 'partial';
+    const b2Text = await (await harness.win.fetch('https://video-weaver.ttvnw.net/stab/primary-1080.m3u8')).text();
+    assert.ok(b2Text.includes('https://backup.ttvnw.net/stab/b12.ts'));
+    assert.ok(!b2Text.includes('stitched-ad.example'));
+    assert.equal(gqlCount, 1, 'Brief partial ads on cached activeBackup must NOT trigger GQL thrashing');
 
-    // Poll 4: primary recovers -> MEDIA-SEQUENCE:520, EXT-X-DISCONTINUITY before p520.ts, DISCONTINUITY-SEQUENCE:1
-    const r4 = await harness.win.fetch('https://video-weaver.ttvnw.net/cont/primary-1080.m3u8');
-    const t4 = await r4.text();
-    assert.ok(t4.includes('#EXT-X-MEDIA-SEQUENCE:520'));
-    assert.ok(t4.includes('#EXT-X-DISCONTINUITY-SEQUENCE:1'));
-    assert.ok(t4.includes('#EXT-X-DISCONTINUITY\n#EXTINF:2.0,live\nhttps://video-edge.ttvnw.net/p520.ts'));
+    // Poll 4 & 5: primary recovers -> returns untouched Response without synthetic DISCONTINUITY-SEQUENCE corruption
+    primaryPhase = 'recovered';
+    const rec1 = await harness.win.fetch('https://video-weaver.ttvnw.net/stab/primary-1080.m3u8');
+    const rec2 = await harness.win.fetch('https://video-weaver.ttvnw.net/stab/primary-1080.m3u8');
+    assert.equal(rec1, rawRecoveredResponse1, 'Recovered primary playlist must be untouched');
+    assert.equal(rec2, rawRecoveredResponse2, 'Recovered primary playlist must be untouched');
+    assert.equal(harness.win.__twitchAdStripDebug.lastStatus.state, 'clean');
+});
 
-    // Poll 5: p520.ts slid off -> DISCONTINUITY-SEQUENCE increments to 2, no EXT-X-DISCONTINUITY tag
-    const r5 = await harness.win.fetch('https://video-weaver.ttvnw.net/cont/primary-1080.m3u8');
-    const t5 = await r5.text();
-    assert.ok(t5.includes('#EXT-X-MEDIA-SEQUENCE:521'));
-    assert.ok(t5.includes('#EXT-X-DISCONTINUITY-SEQUENCE:2'));
-    assert.ok(!t5.includes('#EXT-X-DISCONTINUITY\n'));
+test('15. React Fiber mediaPlayerInstance soft pause/play A/V resync on backup entry/exit, pause guard, and nosync flag', async () => {
+    const primaryMaster = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60',
+        'https://video-weaver.ttvnw.net/syncplayer/primary.m3u8'
+    ].join('\n');
+    const backupMaster = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60',
+        'https://backup.ttvnw.net/syncplayer/backup.m3u8'
+    ].join('\n');
+    const adPlaylist = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:2.0,Amazon|1\nhttps://stitched-ad.example/ad.ts';
+    const cleanBackup = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:20\n#EXTINF:2.0,live\nhttps://backup.ttvnw.net/syncplayer/b20.ts';
+    const cleanPrimary = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:30\n#EXTINF:2.0,live\nhttps://video-edge.ttvnw.net/p30.ts';
+
+    let primaryAd = true;
+    const nowRef = { value: 1000000 };
+
+    const fetchImpl = async (input) => {
+        const url = typeof input === 'string' ? input : input.url;
+        if (url === 'https://gql.twitch.tv/gql') {
+            return new Response(
+                JSON.stringify({ data: { streamPlaybackAccessToken: { value: 'v', signature: 's' } } }),
+                { status: 200 }
+            );
+        }
+        if (url.startsWith('https://usher.ttvnw.net/api/channel/hls/synctestplayer.m3u8')) {
+            return new Response(url.includes('token=primary') ? primaryMaster : backupMaster, { status: 200 });
+        }
+        if (url === 'https://video-weaver.ttvnw.net/syncplayer/primary.m3u8') {
+            return new Response(primaryAd ? adPlaylist : cleanPrimary, { status: 200 });
+        }
+        if (url === 'https://backup.ttvnw.net/syncplayer/backup.m3u8') {
+            return new Response(cleanBackup, { status: 200 });
+        }
+        return new Response('404', { status: 404 });
+    };
+
+    const harness = createWindowHarness({ fetchImpl, nowRef });
+
+    let pauseCalls = 0;
+    let playCalls = 0;
+    let userPaused = false;
+    let volume = 0.42;
+    let muted = false;
+
+    const mockPlayer = {
+        pause() { pauseCalls++; },
+        play() { playCalls++; return Promise.resolve(); },
+        isPaused() { return userPaused; },
+        getVolume() { return volume; },
+        setVolume(v) { volume = v; },
+        isMuted() { return muted; },
+        setMuted(m) { muted = m; }
+    };
+
+    // Build mock React Fiber tree on #root
+    harness.documentMock.setRootElement({
+        __reactFiber$test123: {
+            child: {
+                sibling: {
+                    memoizedProps: { mediaPlayerInstance: mockPlayer }
+                }
+            }
+        }
+    });
+
+    await harness.win.fetch('https://usher.ttvnw.net/api/channel/hls/synctestplayer.m3u8?player_type=site&token=primary&sig=s');
+
+    // Poll 1: enter backup -> triggers 1 soft pause + 150ms delayed play
+    await harness.win.fetch('https://video-weaver.ttvnw.net/syncplayer/primary.m3u8');
+    assert.equal(pauseCalls, 1, 'Entering backup should pause player for A/V resync');
+    assert.equal(harness.win.__twitchAdStripDebug.playerSyncCount, 1);
+    assert.equal(harness.win.__twitchAdStripDebug.lastSyncAction.reason, 'enter_backup');
+
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(playCalls, 1, 'Entering backup should resume player after 150ms');
+    assert.equal(volume, 0.42);
+    assert.equal(muted, false);
+
+    // Poll 2: still on backup -> does NOT resync again mid-break
+    nowRef.value += 5000;
+    await harness.win.fetch('https://video-weaver.ttvnw.net/syncplayer/primary.m3u8');
+    assert.equal(pauseCalls, 1, 'Subsequent backup polls must not re-trigger resync');
+
+    // Poll 3 & 4: recover to primary (2 clean polls) -> triggers exit_backup soft resync on 2nd clean poll
+    primaryAd = false;
+    await harness.win.fetch('https://video-weaver.ttvnw.net/syncplayer/primary.m3u8');
+    assert.equal(pauseCalls, 1);
+    await harness.win.fetch('https://video-weaver.ttvnw.net/syncplayer/primary.m3u8');
+    assert.equal(pauseCalls, 2, 'Exiting backup should trigger exit_backup soft resync');
+    assert.equal(harness.win.__twitchAdStripDebug.lastSyncAction.reason, 'exit_backup');
+    await new Promise((r) => setTimeout(r, 180));
+    assert.equal(playCalls, 2);
+
+    // Pause guard: if user manually paused, do NOT auto-play
+    nowRef.value += 5000;
+    primaryAd = true;
+    userPaused = true;
+    await harness.win.fetch('https://video-weaver.ttvnw.net/syncplayer/primary.m3u8');
+    assert.equal(pauseCalls, 2, 'Must skip resync when user manually paused');
+    assert.equal(playCalls, 2);
+
+    // nosync filter arg disables automatic swap resync
+    const noSyncHarness = createWindowHarness({
+        fetchImpl,
+        args: ['nosync'],
+        useSubstitutedArgs: true
+    });
+    let noSyncPauses = 0;
+    noSyncHarness.documentMock.setRootElement({
+        __reactFiber$test: {
+            memoizedProps: {
+                mediaPlayerInstance: { pause() { noSyncPauses++; }, play() {}, isPaused() { return false; } }
+            }
+        }
+    });
+    await noSyncHarness.win.fetch('https://usher.ttvnw.net/api/channel/hls/synctestplayer.m3u8?player_type=site&token=primary&sig=s');
+    await noSyncHarness.win.fetch('https://video-weaver.ttvnw.net/syncplayer/primary.m3u8');
+    assert.equal(noSyncPauses, 0, 'nosync arg must disable swap resync');
 });
