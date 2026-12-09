@@ -1,0 +1,17 @@
+! Twitch Ad Solutions — uBlock Origin Filters
+! Paste these into uBlock Origin Dashboard -> My filters, then click "Apply changes".
+! Requires `userResourcesLocation` in uBlock Origin Advanced settings to point to `twitch-videoad.js`.
+
+! Primary video ad-stripping scriptlet (default: backup stream swap + M3U8 strip fallback)
+twitch.tv##+js(twitch-videoad)
+
+! Optional scriptlet flags (uncomment ONE variant instead of the line above if desired):
+! twitch.tv##+js(twitch-videoad, debug)
+! twitch.tv##+js(twitch-videoad, nobanner)
+! twitch.tv##+js(twitch-videoad, strip-only)
+
+! Companion cosmetic & third-party display ad rules for Twitch
+||amazon-adsystem.com^$domain=twitch.tv
+twitch.tv##.stream-display-ad__container
+twitch.tv##[data-test-selector="sad-overlay"]
+twitch.tv##[data-a-target="video-ad-label"]

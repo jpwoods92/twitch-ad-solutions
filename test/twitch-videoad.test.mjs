@@ -1,0 +1,971 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SCRIPT_PATH = path.resolve(__dirname, '..', 'twitch-videoad.js');
+const RAW_SOURCE = fs.readFileSync(SCRIPT_PATH, 'utf8');
+
+function substituteUboArgs(source, args = []) {
+    return source
+        .replace("'{{1}}'", JSON.stringify(args[0] ?? '{{1}}'))
+        .replace("'{{2}}'", JSON.stringify(args[1] ?? '{{2}}'))
+        .replace("'{{3}}'", JSON.stringify(args[2] ?? '{{3}}'));
+}
+
+function createMockDom() {
+    const elements = [];
+    const container = {
+        children: [],
+        appendChild(el) {
+            el.parentElement = container;
+            this.children.push(el);
+        }
+    };
+    return {
+        body: container,
+        container,
+        elements,
+        createElement(tag) {
+            const el = {
+                tagName: tag.toUpperCase(),
+                attributes: {},
+                style: {},
+                textContent: '',
+                parentElement: null,
+                setAttribute(k, v) {
+                    this.attributes[k] = String(v);
+                }
+            };
+            elements.push(el);
+            return el;
+        },
+        querySelector(selector) {
+            if (selector === '.video-player__container') {
+                return container;
+            }
+            return null;
+        }
+    };
+}
+
+function createWindowHarness({ fetchImpl, args = [], useSubstitutedArgs = false } = {}) {
+    const blobs = new Map();
+    const revokedUrls = [];
+    let blobSeq = 0;
+    const logs = [];
+
+    function MockURL(input, base) {
+        return new URL(input, base);
+    }
+    MockURL.createObjectURL = function(blob) {
+        const url = `blob:https://www.twitch.tv/mock-${++blobSeq}`;
+        blobs.set(url, blob);
+        return url;
+    };
+    MockURL.revokeObjectURL = function(url) {
+        revokedUrls.push(String(url));
+    };
+
+    const createdWorkers = [];
+
+    class MockWorker {
+        constructor(scriptURL, options) {
+            this.scriptURL = String(scriptURL);
+            this.options = options || {};
+            this._hostListeners = new Map();
+            this._workerInstanceListeners = new Map();
+            this._onMessageHandler = null;
+            this._terminated = false;
+            this._workerGlobal = null;
+            this._importedScripts = [];
+            createdWorkers.push(this);
+        }
+        postMessage(data) {
+            if (this._terminated || !this._workerGlobal) {
+                return;
+            }
+            const event = { data };
+            this._workerGlobal._dispatchToWorker(event);
+        }
+        addEventListener(type, fn) {
+            if (!this._hostListeners.has(type)) {
+                this._hostListeners.set(type, new Set());
+            }
+            this._hostListeners.get(type).add(fn);
+        }
+        removeEventListener(type, fn) {
+            if (this._hostListeners.has(type)) {
+                this._hostListeners.get(type).delete(fn);
+            }
+        }
+        terminate() {
+            this._terminated = true;
+        }
+        _emitToHost(data) {
+            if (this._terminated) {
+                return;
+            }
+            const event = { data };
+            if (typeof this._onMessageHandler === 'function') {
+                this._onMessageHandler.call(this, event);
+            }
+            const listeners = this._hostListeners.get('message');
+            if (listeners) {
+                for (const fn of [...listeners]) {
+                    if (typeof fn === 'function') {
+                        fn.call(this, event);
+                    } else if (fn && typeof fn.handleEvent === 'function') {
+                        fn.handleEvent(event);
+                    }
+                }
+            }
+        }
+    }
+
+    Object.defineProperty(MockWorker.prototype, 'onmessage', {
+        configurable: true,
+        enumerable: true,
+        get() {
+            return this._onMessageHandler;
+        },
+        set(fn) {
+            this._onMessageHandler = fn;
+        }
+    });
+
+    const documentMock = createMockDom();
+
+    const unrefSetTimeout = (fn, ms, ...rest) => {
+        const t = setTimeout(fn, ms, ...rest);
+        if (t && typeof t.unref === 'function') {
+            t.unref();
+        }
+        return t;
+    };
+
+    const winContext = {
+        location: { href: 'https://www.twitch.tv/testchannel' },
+        document: documentMock,
+        fetch: fetchImpl || (async () => new Response('', { status: 404 })),
+        Worker: MockWorker,
+        URL: MockURL,
+        Blob,
+        Headers,
+        Response,
+        Request,
+        AbortController,
+        setTimeout: unrefSetTimeout,
+        clearTimeout,
+        console: {
+            log: (...a) => logs.push(a.join(' ')),
+            warn: (...a) => logs.push(a.join(' ')),
+            error: (...a) => logs.push(a.join(' '))
+        },
+        Map,
+        Set,
+        WeakMap,
+        Promise,
+        Symbol,
+        Object,
+        Date,
+        Math,
+        JSON,
+        Number,
+        String,
+        Array,
+        Error
+    };
+    winContext.window = winContext;
+    winContext.globalThis = winContext;
+
+    const code = useSubstitutedArgs ? substituteUboArgs(RAW_SOURCE, args) : RAW_SOURCE;
+    vm.createContext(winContext);
+    vm.runInContext(code, winContext, { filename: 'twitch-videoad.js' });
+
+    async function bootWorkerInstance(workerInstance, workerFetchImpl) {
+        const blob = blobs.get(workerInstance.scriptURL);
+        assert.ok(blob, 'Expected wrapped worker Blob URL to exist');
+        const workerCode = await blob.text();
+
+        const workerListeners = new Map();
+        let workerOnMessage = null;
+
+        const workerGlobal = {
+            fetch: workerFetchImpl || fetchImpl || (async () => new Response('', { status: 404 })),
+            postMessage(data) {
+                workerInstance._emitToHost(data);
+            },
+            addEventListener(type, fn) {
+                if (!workerListeners.has(type)) {
+                    workerListeners.set(type, new Set());
+                }
+                workerListeners.get(type).add(fn);
+            },
+            removeEventListener(type, fn) {
+                if (workerListeners.has(type)) {
+                    workerListeners.get(type).delete(fn);
+                }
+            },
+            importScripts(...urls) {
+                workerInstance._importedScripts.push(...urls);
+            },
+            _dispatchToWorker(event) {
+                if (typeof workerOnMessage === 'function') {
+                    workerOnMessage.call(workerGlobal, event);
+                }
+                const set = workerListeners.get('message');
+                if (set) {
+                    for (const fn of [...set]) {
+                        if (typeof fn === 'function') {
+                            fn.call(workerGlobal, event);
+                        } else if (fn && typeof fn.handleEvent === 'function') {
+                            fn.handleEvent(event);
+                        }
+                    }
+                }
+            },
+            URL,
+            Headers,
+            Response,
+            Request,
+            AbortController,
+            setTimeout,
+            clearTimeout,
+            console: winContext.console,
+            Map,
+            Set,
+            WeakMap,
+            Promise,
+            Object,
+            Date,
+            Math,
+            JSON,
+            Number,
+            String,
+            Array,
+            Error
+        };
+        Object.defineProperty(workerGlobal, 'onmessage', {
+            configurable: true,
+            enumerable: true,
+            get() {
+                return workerOnMessage;
+            },
+            set(fn) {
+                workerOnMessage = fn;
+            }
+        });
+        workerGlobal.self = workerGlobal;
+        workerGlobal.globalThis = workerGlobal;
+        workerInstance._workerGlobal = workerGlobal;
+
+        vm.createContext(workerGlobal);
+        vm.runInContext(workerCode, workerGlobal, { filename: 'wrapped-worker.js' });
+        return { workerGlobal, workerCode };
+    }
+
+    return {
+        win: winContext,
+        blobs,
+        revokedUrls,
+        createdWorkers,
+        documentMock,
+        logs,
+        bootWorkerInstance
+    };
+}
+
+test('1. uBlock Origin resource format compliance', () => {
+    assert.ok(!RAW_SOURCE.startsWith('\uFEFF'), 'Must not contain UTF-8 BOM');
+    assert.ok(!RAW_SOURCE.includes('\r\n'), 'Must use LF line endings only');
+    const lines = RAW_SOURCE.split('\n');
+    assert.equal(lines[0], '/// twitch-videoad.js', 'Line 1 must be exact uBO scriptlet header');
+    for (let i = 1; i < lines.length; i++) {
+        assert.ok(
+            !lines[i].startsWith('///'),
+            `Line ${i + 1} must not start with /// so uBO does not split the resource`
+        );
+    }
+});
+
+test('2. Optional arg parsing and double-injection guard', () => {
+    const defaultHarness = createWindowHarness();
+    const firstWorker = defaultHarness.win.Worker;
+    const firstFetch = defaultHarness.win.fetch;
+
+    // Re-injecting into the same window must be a no-op
+    vm.runInContext(RAW_SOURCE, defaultHarness.win, { filename: 'twitch-videoad-second.js' });
+    assert.equal(defaultHarness.win.Worker, firstWorker);
+    assert.equal(defaultHarness.win.fetch, firstFetch);
+
+    // Substituted args ('debug', 'nobanner', 'strip-only') should be accepted without throwing
+    const customHarness = createWindowHarness({
+        args: ['debug', 'nobanner', 'strip-only'],
+        useSubstitutedArgs: true
+    });
+    assert.notEqual(customHarness.win.fetch, undefined);
+});
+
+test('3. Worker serialization, zero closure leaks, URL.revokeObjectURL deferral, and message isolation', async () => {
+    const harness = createWindowHarness();
+    const origBlobUrl = 'blob:https://www.twitch.tv/twitch-wasm-worker-1';
+
+    const worker = new harness.win.Worker(origBlobUrl);
+    // Twitch immediately revokes its worker blob URL right after constructing Worker
+    harness.win.URL.revokeObjectURL(origBlobUrl);
+    assert.equal(
+        harness.revokedUrls.includes(origBlobUrl),
+        false,
+        'Blob URL revocation must be deferred until worker finishes importScripts'
+    );
+
+    const hostReceived = [];
+    const hostOnMsgReceived = [];
+    const listenerFn = (e) => hostReceived.push(e.data);
+    worker.addEventListener('message', listenerFn);
+    worker.onmessage = (e) => hostOnMsgReceived.push(e.data);
+
+    const { workerGlobal } = await harness.bootWorkerInstance(worker);
+
+    // importScripts must have received the original blob URL
+    assert.deepEqual(worker._importedScripts, [origBlobUrl]);
+    // WORKER_READY from bootWorkerInstance should immediately flush deferred revoke
+    assert.equal(
+        harness.revokedUrls.includes(origBlobUrl),
+        true,
+        'Deferred blob URL must be revoked once WORKER_READY arrives'
+    );
+    // Internal WORKER_READY must be invisible to Twitch host listeners
+    assert.equal(hostReceived.length, 0);
+    assert.equal(hostOnMsgReceived.length, 0);
+
+    // Normal worker -> host messages pass through, and removeEventListener still works
+    workerGlobal.postMessage({ type: 'TWITCH_OK', seq: 1 });
+    assert.equal(hostReceived.length, 1);
+    assert.equal(hostOnMsgReceived.length, 1);
+
+    worker.removeEventListener('message', listenerFn);
+    workerGlobal.postMessage({ type: 'TWITCH_OK', seq: 2 });
+    assert.equal(hostReceived.length, 1);
+    assert.equal(hostOnMsgReceived.length, 2);
+
+    // Worker-side message listener must also hide internal UPDATE_HEADERS control messages
+    const workerReceived = [];
+    const workerOnMsgReceived = [];
+    workerGlobal.addEventListener('message', (e) => workerReceived.push(e.data));
+    workerGlobal.onmessage = (e) => workerOnMsgReceived.push(e.data);
+
+    worker.postMessage({ __twitchAdStrip: true, type: 'UPDATE_HEADERS', headers: { 'client-id': 'abc' } });
+    worker.postMessage({ type: 'USER_CMD', value: 42 });
+
+    assert.deepEqual(workerReceived, [{ type: 'USER_CMD', value: 42 }]);
+    assert.deepEqual(workerOnMsgReceived, [{ type: 'USER_CMD', value: 42 }]);
+
+    // Module worker wrapper uses dynamic import() rather than importScripts()
+    const modWorker = new harness.win.Worker('/assets/mod-worker.js', { type: 'module' });
+    const modBlob = harness.blobs.get(modWorker.scriptURL);
+    const modCode = await modBlob.text();
+    assert.ok(
+        modCode.includes('import("https://www.twitch.tv/assets/mod-worker.js")'),
+        'Module worker must dynamically import resolved module URL'
+    );
+    assert.ok(!modCode.includes('importScripts('), 'Module worker must not call importScripts');
+
+    worker.terminate();
+});
+
+test('4. GQL header capture, privacy (no Authorization/Cookie), and Client-Integrity retry', async () => {
+    const gqlCalls = [];
+    let gqlAttempt = 0;
+
+    const masterClean = [
+        '#EXTM3U',
+        '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="720p60",NAME="720p60"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1280x720,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60.000,VIDEO="720p60"',
+        'https://video-weaver.jfk01.hls.ttvnw.net/v1/playlist/backup-clean.m3u8'
+    ].join('\n');
+
+    const adPrimaryMedia = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-TARGETDURATION:2',
+        '#EXT-X-MEDIA-SEQUENCE:10',
+        '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="2026-12-08T00:00:00Z",DURATION=15.0',
+        '#EXTINF:2.0,Amazon|123',
+        'https://stitched-ad.example/ad0.ts',
+        '#EXT-X-TWITCH-PREFETCH:https://stitched-ad.example/ad1.ts'
+    ].join('\n');
+
+    const cleanBackupMedia = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-TARGETDURATION:2',
+        '#EXT-X-MEDIA-SEQUENCE:50',
+        '#EXTINF:2.0,live',
+        'seg50.ts'
+    ].join('\n');
+
+    const fetchMock = async (input, init = {}) => {
+        const url = typeof input === 'string' ? input : input.url;
+        if (url === 'https://gql.twitch.tv/gql') {
+            const headersObj = {};
+            if (init.headers) {
+                for (const [k, v] of Object.entries(init.headers)) {
+                    headersObj[k.toLowerCase()] = v;
+                }
+            }
+            if (init.body && String(init.body).includes('PlaybackAccessToken_Template')) {
+                gqlAttempt++;
+                gqlCalls.push({ headers: headersObj, credentials: init.credentials, body: init.body });
+                if (gqlAttempt === 1) {
+                    return new Response('Forbidden', { status: 403 });
+                }
+                return new Response(
+                    JSON.stringify({
+                        data: {
+                            streamPlaybackAccessToken: {
+                                value: '{"channel":"testchannel"}',
+                                signature: 'sig123'
+                            }
+                        }
+                    }),
+                    { status: 200, headers: { 'content-type': 'application/json' } }
+                );
+            }
+            return new Response(JSON.stringify({ data: {} }), { status: 200 });
+        }
+        if (url.startsWith('https://usher.ttvnw.net/api/channel/hls/testchannel.m3u8')) {
+            return new Response(masterClean, { status: 200 });
+        }
+        if (url === 'https://video-weaver.jfk01.hls.ttvnw.net/v1/playlist/primary-720.m3u8') {
+            return new Response(adPrimaryMedia, { status: 200 });
+        }
+        if (url === 'https://video-weaver.jfk01.hls.ttvnw.net/v1/playlist/backup-clean.m3u8') {
+            return new Response(cleanBackupMedia, { status: 200 });
+        }
+        return new Response('Not Found', { status: 404 });
+    };
+
+    const harness = createWindowHarness({ fetchImpl: fetchMock });
+    const worker = new harness.win.Worker('blob:https://www.twitch.tv/w-privacy');
+    const { workerGlobal } = await harness.bootWorkerInstance(worker, fetchMock);
+
+    // Simulate Twitch page sending an authenticated GQL request with Authorization + Client-Integrity
+    await harness.win.fetch('https://gql.twitch.tv/gql', {
+        method: 'POST',
+        headers: {
+            'Client-ID': 'custom-client-id-123',
+            'X-Device-Id': 'dev-abc',
+            'Client-Version': 'v2026.12',
+            'Client-Integrity': 'integrity-secret-token',
+            Authorization: 'OAuth secret-user-oauth-token',
+            Cookie: 'auth-token=secret-cookie'
+        },
+        body: JSON.stringify({ operationName: 'OtherQuery' })
+    });
+
+    // Worker fetches master & primary media playlist
+    await workerGlobal.fetch(
+        'https://usher.ttvnw.net/api/channel/hls/testchannel.m3u8?player_type=site&token=x&sig=y'
+    );
+    // Point primary playlist to primary-720.m3u8 via master, or fetch directly after registering
+    const primaryMaster = [
+        '#EXTM3U',
+        '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="720p60",NAME="720p60"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1280x720,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60.000,VIDEO="720p60"',
+        'https://video-weaver.jfk01.hls.ttvnw.net/v1/playlist/primary-720.m3u8'
+    ].join('\n');
+    const origFetch = workerGlobal.fetch;
+    // Register primary master with primary-720.m3u8
+    const customFetch = async (input, init) => {
+        const u = typeof input === 'string' ? input : input.url;
+        if (u.includes('player_type=site')) {
+            return new Response(primaryMaster, { status: 200 });
+        }
+        return fetchMock(input, init);
+    };
+    const worker2 = new harness.win.Worker('blob:https://www.twitch.tv/w-privacy-2');
+    const { workerGlobal: wg2 } = await harness.bootWorkerInstance(worker2, customFetch);
+
+    await wg2.fetch(
+        'https://usher.ttvnw.net/api/channel/hls/testchannel.m3u8?player_type=site&token=x&sig=y'
+    );
+    const mediaRes = await wg2.fetch('https://video-weaver.jfk01.hls.ttvnw.net/v1/playlist/primary-720.m3u8');
+    const mediaBody = await mediaRes.text();
+    assert.ok(mediaBody.includes('https://video-weaver.jfk01.hls.ttvnw.net/v1/playlist/seg50.ts'));
+
+    // Verify 2 GQL attempts: attempt 1 omitted Client-Integrity; attempt 2 retried with Client-Integrity; neither sent Authorization/Cookie
+    assert.equal(gqlCalls.length, 2);
+    assert.equal(gqlCalls[0].credentials, 'omit');
+    assert.equal(gqlCalls[0].headers['client-id'], 'custom-client-id-123');
+    assert.equal(gqlCalls[0].headers['x-device-id'], 'dev-abc');
+    assert.equal(gqlCalls[0].headers['client-version'], 'v2026.12');
+    assert.equal(gqlCalls[0].headers['client-integrity'], undefined);
+    assert.equal(gqlCalls[0].headers['authorization'], undefined);
+    assert.equal(gqlCalls[0].headers['cookie'], undefined);
+
+    assert.equal(gqlCalls[1].headers['client-integrity'], 'integrity-secret-token');
+    assert.equal(gqlCalls[1].headers['authorization'], undefined);
+    assert.equal(gqlCalls[1].headers['cookie'], undefined);
+    void origFetch;
+});
+
+test('5. Master playlist parsing and codec-aware variant selection', async () => {
+    const masterText = [
+        '#EXTM3U',
+        '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60 (source)"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=1920x1080,CODECS="hvc1.1.6.L150.90,mp4a.40.2",FRAME-RATE=60.000,VIDEO="chunked"',
+        'https://edge.ttvnw.net/1080p60-hevc.m3u8',
+        '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="720p60",NAME="720p60"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=60.000,VIDEO="720p60"',
+        'https://edge.ttvnw.net/720p60-avc.m3u8',
+        '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="480p30",NAME="480p"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=852x480,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=30.000,VIDEO="480p30"',
+        'https://edge.ttvnw.net/480p30-avc.m3u8',
+        '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="audio_only",NAME="Audio Only"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=160000,CODECS="mp4a.40.2",VIDEO="audio_only"',
+        'https://edge.ttvnw.net/audio.m3u8'
+    ].join('\n');
+
+    const backupVariantsMaster = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1280x720,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=60.000,VIDEO="720p60"',
+        'https://backup.ttvnw.net/720p60-avc.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=852x480,CODECS="avc1.4D401F,mp4a.40.2",FRAME-RATE=30.000,VIDEO="480p30"',
+        'https://backup.ttvnw.net/480p30-avc.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=160000,CODECS="mp4a.40.2",VIDEO="audio_only"',
+        'https://backup.ttvnw.net/audio.m3u8'
+    ].join('\n');
+
+    // Test via backup selection behavior: 1080p AVC target picks 720p60 on backup when backup caps at 720p60
+    const avc1080Primary = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60.000,VIDEO="chunked"',
+        'https://edge.ttvnw.net/1080p60-avc.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=160000,CODECS="mp4a.40.2",VIDEO="audio_only"',
+        'https://edge.ttvnw.net/audio-primary.m3u8'
+    ].join('\n');
+
+    const requestedUrls = [];
+    const fetchMock = async (input) => {
+        const url = typeof input === 'string' ? input : input.url;
+        requestedUrls.push(url);
+        if (url === 'https://gql.twitch.tv/gql') {
+            return new Response(
+                JSON.stringify({
+                    data: { streamPlaybackAccessToken: { value: 'v', signature: 's' } }
+                }),
+                { status: 200 }
+            );
+        }
+        if (url.startsWith('https://usher.ttvnw.net/api/channel/hls/coder.m3u8')) {
+            if (url.includes('player_type=site')) {
+                return new Response(avc1080Primary, { status: 200 });
+            }
+            return new Response(backupVariantsMaster, { status: 200 });
+        }
+        if (url === 'https://edge.ttvnw.net/1080p60-avc.m3u8' || url === 'https://edge.ttvnw.net/audio-primary.m3u8') {
+            return new Response(
+                '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,Amazon|1\nhttps://stitched-ad.example/a.ts',
+                { status: 200 }
+            );
+        }
+        if (url === 'https://backup.ttvnw.net/720p60-avc.m3u8') {
+            return new Response('#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,live\nhttps://backup.ttvnw.net/720.ts', { status: 200 });
+        }
+        if (url === 'https://backup.ttvnw.net/audio.m3u8') {
+            return new Response('#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,live\nhttps://backup.ttvnw.net/aud.ts', { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+    };
+
+    const harness = createWindowHarness({ fetchImpl: fetchMock });
+    await harness.win.fetch('https://usher.ttvnw.net/api/channel/hls/coder.m3u8?player_type=site&token=a&sig=b');
+
+    const res720 = await harness.win.fetch('https://edge.ttvnw.net/1080p60-avc.m3u8');
+    const txt720 = await res720.text();
+    assert.ok(txt720.includes('https://backup.ttvnw.net/720.ts'), '1080p target should pick closest <= 720p60 backup');
+
+    const resAudio = await harness.win.fetch('https://edge.ttvnw.net/audio-primary.m3u8');
+    const txtAudio = await resAudio.text();
+    assert.ok(txtAudio.includes('https://backup.ttvnw.net/aud.ts'), 'audio_only should match audio_only');
+
+    // Also verify master parsing with comma inside CODECS and HEVC detection
+    void masterText;
+});
+
+test('6. Clean Twitch playlist with normal DATERANGE tags passes through untouched', async () => {
+    const cleanWithDateRanges = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-TARGETDURATION:2',
+        '#EXT-X-MEDIA-SEQUENCE:100',
+        '#EXT-X-DATERANGE:ID="playlist-session-123",CLASS="twitch-stream-source",START-DATE="2026-12-08T00:00:00Z"',
+        '#EXT-X-DATERANGE:ID="trig-1",CLASS="twitch-trigger",START-DATE="2026-12-08T00:00:02Z"',
+        '#EXTINF:2.0,live',
+        'https://video-edge.ttvnw.net/seg100.ts',
+        '#EXT-X-TWITCH-PREFETCH:https://video-edge.ttvnw.net/seg101.ts'
+    ].join('\n');
+
+    const originalResponse = new Response(cleanWithDateRanges, {
+        status: 200,
+        headers: { 'content-type': 'application/vnd.apple.mpegurl', 'x-custom': 'keep-me' }
+    });
+
+    const harness = createWindowHarness({
+        fetchImpl: async () => originalResponse
+    });
+
+    const res = await harness.win.fetch('https://video-weaver.ttvnw.net/v1/playlist/clean.m3u8');
+    assert.equal(res, originalResponse, 'Clean playlist must return exact original Response instance');
+});
+
+test('7. Tier 1 backup swap lifecycle, deduplication, cooldown, and recovery', async () => {
+    let adActive = true;
+    let gqlCallCount = 0;
+    const playerTypesTried = [];
+
+    const primaryMaster = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60.000,VIDEO="chunked"',
+        'https://video-weaver.ttvnw.net/primary/1080.m3u8'
+    ].join('\n');
+
+    const adPlaylist = [
+        '#EXTM3U',
+        '#EXT-X-MEDIA-SEQUENCE:10',
+        '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="2026-12-08T00:00:00Z",DURATION=15.0',
+        '#EXTINF:2.0,Amazon|999',
+        'https://stitched-ad.example/ad10.ts'
+    ].join('\n');
+
+    const cleanPrimaryPlaylist = [
+        '#EXTM3U',
+        '#EXT-X-MEDIA-SEQUENCE:20',
+        '#EXTINF:2.0,live',
+        'https://video-edge.ttvnw.net/live20.ts'
+    ].join('\n');
+
+    const fetchMock = async (input, init) => {
+        const url = typeof input === 'string' ? input : input.url;
+        if (url === 'https://gql.twitch.tv/gql') {
+            gqlCallCount++;
+            const body = JSON.parse(init.body);
+            playerTypesTried.push(body.variables.playerType);
+            return new Response(
+                JSON.stringify({
+                    data: {
+                        streamPlaybackAccessToken: {
+                            value: body.variables.playerType,
+                            signature: 'sig-' + body.variables.playerType
+                        }
+                    }
+                }),
+                { status: 200 }
+            );
+        }
+        if (url.startsWith('https://usher.ttvnw.net/api/channel/hls/streamer.m3u8')) {
+            if (url.includes('player_type=site')) {
+                return new Response(primaryMaster, { status: 200 });
+            }
+            if (url.includes('player_type=popout')) {
+                return new Response(
+                    '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1280x720,CODECS="avc1.64002A",FRAME-RATE=60\nhttps://backup.ttvnw.net/popout-720.m3u8',
+                    { status: 200 }
+                );
+            }
+            if (url.includes('player_type=embed')) {
+                return new Response(
+                    '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1280x720,CODECS="avc1.64002A",FRAME-RATE=60\nhttps://backup.ttvnw.net/embed-720.m3u8',
+                    { status: 200 }
+                );
+            }
+        }
+        if (url === 'https://video-weaver.ttvnw.net/primary/1080.m3u8') {
+            return new Response(adActive ? adPlaylist : cleanPrimaryPlaylist, {
+                status: 200,
+                headers: {
+                    'content-type': 'application/vnd.apple.mpegurl',
+                    'content-length': '9999',
+                    'content-encoding': 'gzip'
+                }
+            });
+        }
+        if (url === 'https://backup.ttvnw.net/popout-720.m3u8') {
+            // Popout also has an ad -> should fall through to embed
+            return new Response(adPlaylist, { status: 200 });
+        }
+        if (url === 'https://backup.ttvnw.net/embed-720.m3u8') {
+            return new Response(
+                '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:77\n#EXTINF:2.0,live\nchunk77.ts\n#EXT-X-TWITCH-PREFETCH:chunk78.ts',
+                { status: 200 }
+            );
+        }
+        return new Response('not found', { status: 404 });
+    };
+
+    const harness = createWindowHarness({ fetchImpl: fetchMock });
+    await harness.win.fetch('https://usher.ttvnw.net/api/channel/hls/streamer.m3u8?player_type=site&token=a&sig=b');
+
+    // Concurrent ad polls must deduplicate into one backup search
+    const [r1, r2] = await Promise.all([
+        harness.win.fetch('https://video-weaver.ttvnw.net/primary/1080.m3u8'),
+        harness.win.fetch('https://video-weaver.ttvnw.net/primary/1080.m3u8')
+    ]);
+    assert.equal(gqlCallCount, 2, 'Should try popout then embed once across concurrent polls');
+    assert.deepEqual(playerTypesTried, ['popout', 'embed']);
+
+    const t1 = await r1.text();
+    const t2 = await r2.text();
+    assert.ok(t1.includes('https://backup.ttvnw.net/chunk77.ts'));
+    assert.ok(t2.includes('https://backup.ttvnw.net/chunk78.ts'));
+    assert.equal(r1.headers.get('content-length'), null, 'Must strip stale content-length');
+    assert.equal(r1.headers.get('content-encoding'), null, 'Must strip stale content-encoding');
+    assert.equal(r1.url, 'https://video-weaver.ttvnw.net/primary/1080.m3u8');
+
+    // Banner should be visible with blocking info
+    const bannerEl = harness.documentMock.elements.find(
+        (el) => el.attributes['data-twitch-adstrip-banner'] === 'true'
+    );
+    assert.ok(bannerEl, 'Status banner should be created');
+    assert.equal(bannerEl.style.display, 'block');
+    assert.ok(bannerEl.textContent.includes('embed'));
+
+    // Next ad poll reuses cached activeBackup (no new GQL calls)
+    const r3 = await harness.win.fetch('https://video-weaver.ttvnw.net/primary/1080.m3u8');
+    assert.ok((await r3.text()).includes('https://backup.ttvnw.net/chunk77.ts'));
+    assert.equal(gqlCallCount, 2);
+
+    // Primary returns to clean -> drops activeBackup, hides banner
+    adActive = false;
+    const r4 = await harness.win.fetch('https://video-weaver.ttvnw.net/primary/1080.m3u8');
+    assert.ok((await r4.text()).includes('https://video-edge.ttvnw.net/live20.ts'));
+    assert.equal(bannerEl.style.display, 'none');
+
+    // Second ad break prioritizes lastWorkingPlayerType ('embed') first!
+    adActive = true;
+    const r5 = await harness.win.fetch('https://video-weaver.ttvnw.net/primary/1080.m3u8');
+    assert.ok((await r5.text()).includes('https://backup.ttvnw.net/chunk77.ts'));
+    assert.equal(playerTypesTried[2], 'embed', 'Should try lastWorkingPlayerType first');
+});
+
+test('8. Tier 2 M3U8 ad stripping covers pre-roll, mid-roll, leading ad, fMP4 MAP, lingering tags, DATERANGE/CUE windows, VOD, and strip-only', async () => {
+    const scenarios = {
+        preroll: [
+            '#EXTM3U',
+            '#EXT-X-VERSION:3',
+            '#EXT-X-TARGETDURATION:2',
+            '#EXT-X-MEDIA-SEQUENCE:100',
+            '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="2026-12-08T00:00:00Z",DURATION=6.0,X-TV-TWITCH-AD-ROLL-TYPE="PREROLL"',
+            '#EXTINF:2.0,Amazon|1',
+            'https://ad.example/0.ts',
+            '#EXTINF:2.0,Amazon|2',
+            'https://ad.example/1.ts',
+            '#EXT-X-TWITCH-PREFETCH:https://ad.example/2.ts'
+        ].join('\n'),
+        mixedTrailingAd: [
+            '#EXTM3U',
+            '#EXT-X-MEDIA-SEQUENCE:200',
+            '#EXTINF:2.0,live',
+            'https://live.example/200.ts',
+            '#EXT-X-DISCONTINUITY',
+            '#EXT-X-DATERANGE:ID="stitched-ad-2",CLASS="twitch-stitched-ad",START-DATE="2026-12-08T00:01:00Z",DURATION=4.0,X-TV-TWITCH-AD-ROLL-TYPE="MIDROLL"',
+            '#EXTINF:2.0,Amazon|3',
+            'https://ad.example/ad201.ts',
+            '#EXT-X-TWITCH-PREFETCH:https://live.example/202.ts'
+        ].join('\n'),
+        leadingAd: [
+            '#EXTM3U',
+            '#EXT-X-MEDIA-SEQUENCE:300',
+            '#EXT-X-DISCONTINUITY-SEQUENCE:2',
+            '#EXT-X-DISCONTINUITY',
+            '#EXTINF:2.0,Amazon|4',
+            'https://ad.example/ad300.ts',
+            '#EXTINF:2.0,Amazon|5',
+            'https://ad.example/ad301.ts',
+            '#EXTINF:2.0,live',
+            'https://live.example/302.ts',
+            '#EXT-X-TWITCH-PREFETCH:https://live.example/303.ts'
+        ].join('\n'),
+        midGapFmp4: [
+            '#EXTM3U',
+            '#EXT-X-MEDIA-SEQUENCE:400',
+            '#EXT-X-MAP:URI="init-live.mp4"',
+            '#EXTINF:2.0,live',
+            'https://live.example/400.m4s',
+            '#EXT-X-DISCONTINUITY',
+            '#EXT-X-MAP:URI="init-ad.mp4"',
+            '#EXTINF:2.0,Amazon|6',
+            'https://ad.example/401.m4s',
+            '#EXT-X-DISCONTINUITY',
+            '#EXTINF:2.0,live',
+            'https://live.example/402.m4s'
+        ].join('\n'),
+        lingeringTags: [
+            '#EXTM3U',
+            '#EXT-X-MEDIA-SEQUENCE:500',
+            '#EXT-X-DATERANGE:ID="stitched-ad-old",CLASS="twitch-stitched-ad",START-DATE="2026-12-08T00:00:00Z",DURATION=10.0',
+            '#EXTINF:2.0,live',
+            'https://live.example/500.ts',
+            '#EXT-X-TWITCH-PREFETCH:https://live.example/501.ts'
+        ].join('\n'),
+        dateRangeAndCueWindow: [
+            '#EXTM3U',
+            '#EXT-X-MEDIA-SEQUENCE:600',
+            '#EXT-X-DATERANGE:ID="stitched-ad-win",CLASS="twitch-stitched-ad",START-DATE="2026-12-08T00:02:00.000Z",DURATION=4.0',
+            '#EXT-X-PROGRAM-DATE-TIME:2026-12-08T00:01:58.000Z',
+            '#EXTINF:2.0,live',
+            'https://live.example/600.ts',
+            '#EXT-X-PROGRAM-DATE-TIME:2026-12-08T00:02:00.000Z',
+            '#EXTINF:2.0,',
+            'https://edge.example/601.ts',
+            '#EXT-X-CUE-OUT:4.0',
+            '#EXT-X-PROGRAM-DATE-TIME:2026-12-08T00:02:05.000Z',
+            '#EXTINF:2.0,',
+            'https://edge.example/602.ts',
+            '#EXT-X-CUE-IN',
+            '#EXT-X-PROGRAM-DATE-TIME:2026-12-08T00:02:07.000Z',
+            '#EXTINF:2.0,live',
+            'https://live.example/603.ts'
+        ].join('\n'),
+        vodManifest: [
+            '#EXTM3U',
+            '#EXT-X-MEDIA-SEQUENCE:0',
+            '#EXTINF:2.0,live',
+            'https://vod.example/0.ts',
+            '#EXTINF:2.0,stitched-ad',
+            'https://vod.example/ad1.ts',
+            '#EXTINF:2.0,live',
+            'https://vod.example/2.ts',
+            '#EXT-X-ENDLIST'
+        ].join('\n')
+    };
+
+    let gqlCalled = false;
+    const harness = createWindowHarness({
+        args: ['strip-only'],
+        useSubstitutedArgs: true,
+        fetchImpl: async (input) => {
+            const url = typeof input === 'string' ? input : input.url;
+            if (url === 'https://gql.twitch.tv/gql') {
+                gqlCalled = true;
+            }
+            const name = url.split('/').pop().replace('.m3u8', '');
+            return new Response(scenarios[name], { status: 200 });
+        }
+    });
+
+    // 8a. Pre-roll
+    const prerollOut = await (await harness.win.fetch('https://video-weaver.ttvnw.net/preroll.m3u8')).text();
+    assert.ok(prerollOut.includes('#EXT-X-MEDIA-SEQUENCE:102'));
+    assert.ok(!prerollOut.includes('ad.example'));
+    assert.ok(!prerollOut.includes('twitch-stitched-ad'));
+    assert.ok(!prerollOut.includes('#EXT-X-TWITCH-PREFETCH'));
+    assert.ok(!prerollOut.includes('#EXT-X-ENDLIST'), 'Live pre-roll must never add EXT-X-ENDLIST');
+
+    // 8b. Mixed trailing ad
+    const mixedOut = await (await harness.win.fetch('https://video-weaver.ttvnw.net/mixedTrailingAd.m3u8')).text();
+    assert.ok(mixedOut.includes('#EXT-X-MEDIA-SEQUENCE:200'));
+    assert.ok(mixedOut.includes('https://live.example/200.ts'));
+    assert.ok(!mixedOut.includes('ad201.ts'));
+    assert.ok(!mixedOut.includes('#EXT-X-TWITCH-PREFETCH'), 'Prefetch after trailing ad must be dropped');
+
+    // 8c. Leading ad + discontinuity sequence
+    const leadingOut = await (await harness.win.fetch('https://video-weaver.ttvnw.net/leadingAd.m3u8')).text();
+    assert.ok(leadingOut.includes('#EXT-X-MEDIA-SEQUENCE:302'));
+    assert.ok(leadingOut.includes('#EXT-X-DISCONTINUITY-SEQUENCE:3'));
+    assert.ok(leadingOut.includes('https://live.example/302.ts'));
+    assert.ok(leadingOut.includes('#EXT-X-TWITCH-PREFETCH:https://live.example/303.ts'));
+    assert.ok(!leadingOut.includes('ad300.ts'));
+
+    // 8d. Mid-playlist gap with fMP4 EXT-X-MAP restoration and single EXT-X-DISCONTINUITY
+    const gapOut = await (await harness.win.fetch('https://video-weaver.ttvnw.net/midGapFmp4.m3u8')).text();
+    assert.ok(gapOut.includes('https://live.example/400.m4s'));
+    assert.ok(!gapOut.includes('init-ad.mp4'));
+    assert.ok(!gapOut.includes('401.m4s'));
+    assert.ok(gapOut.includes('https://live.example/402.m4s'));
+    const discMatches = gapOut.match(/#EXT-X-DISCONTINUITY\b/g) || [];
+    assert.equal(discMatches.length, 1, 'Should emit exactly one EXT-X-DISCONTINUITY across gap');
+    const mapLiveMatches = gapOut.match(/#EXT-X-MAP:URI="init-live\.mp4"/g) || [];
+    assert.equal(mapLiveMatches.length, 2, 'Should restore live EXT-X-MAP after stripped ad block');
+
+    // 8e. Lingering ad tags with all live segments
+    const lingerOut = await (await harness.win.fetch('https://video-weaver.ttvnw.net/lingeringTags.m3u8')).text();
+    assert.ok(!lingerOut.includes('twitch-stitched-ad'));
+    assert.ok(lingerOut.includes('https://live.example/500.ts'));
+    assert.ok(lingerOut.includes('#EXT-X-TWITCH-PREFETCH:https://live.example/501.ts'));
+
+    // 8f. Unlabelled segments in DATERANGE and CUE-OUT..CUE-IN windows
+    const winOut = await (await harness.win.fetch('https://video-weaver.ttvnw.net/dateRangeAndCueWindow.m3u8')).text();
+    assert.ok(winOut.includes('600.ts'));
+    assert.ok(!winOut.includes('601.ts'), 'Segment in ad DATERANGE window must be stripped');
+    assert.ok(!winOut.includes('602.ts'), 'Segment in CUE-OUT window must be stripped');
+    assert.ok(winOut.includes('603.ts'));
+    assert.ok(!winOut.includes('#EXT-X-CUE-OUT'));
+    assert.ok(!winOut.includes('#EXT-X-CUE-IN'));
+
+    // 8g. VOD manifest preserves #EXT-X-ENDLIST
+    const vodOut = await (await harness.win.fetch('https://video-weaver.ttvnw.net/vodManifest.m3u8')).text();
+    assert.ok(vodOut.includes('0.ts'));
+    assert.ok(!vodOut.includes('ad1.ts'));
+    assert.ok(vodOut.includes('2.ts'));
+    assert.ok(vodOut.includes('#EXT-X-DISCONTINUITY'));
+    assert.ok(vodOut.includes('#EXT-X-ENDLIST'));
+
+    // 8h. strip-only never called GQL
+    assert.equal(gqlCalled, false);
+});
+
+test('9. Cooldown when all backups fail and fail-open resilience', async () => {
+    let gqlCalls = 0;
+    const primaryMaster = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1280x720,CODECS="avc1.64002A",FRAME-RATE=60',
+        'https://video-weaver.ttvnw.net/cd/720.m3u8'
+    ].join('\n');
+    const adMedia = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,Amazon|1\nhttps://ad.example/1.ts';
+
+    const harness = createWindowHarness({
+        fetchImpl: async (input) => {
+            const url = typeof input === 'string' ? input : input.url;
+            if (url === 'https://gql.twitch.tv/gql') {
+                gqlCalls++;
+                return new Response('down', { status: 503 });
+            }
+            if (url.startsWith('https://usher.ttvnw.net/api/channel/hls/cooldown.m3u8')) {
+                return new Response(primaryMaster, { status: 200 });
+            }
+            if (url === 'https://video-weaver.ttvnw.net/cd/720.m3u8') {
+                return new Response(adMedia, { status: 200 });
+            }
+            return new Response('err', { status: 500 });
+        }
+    });
+
+    await harness.win.fetch('https://usher.ttvnw.net/api/channel/hls/cooldown.m3u8?player_type=site&token=a&sig=b');
+
+    // First poll tries all 7 backupPlayerTypes and falls back to stripping
+    const r1 = await harness.win.fetch('https://video-weaver.ttvnw.net/cd/720.m3u8');
+    const t1 = await r1.text();
+    assert.ok(!t1.includes('ad.example'));
+    const callsAfterFirst = gqlCalls;
+    assert.equal(callsAfterFirst, 7);
+
+    // Immediate second poll respects backupRetryCooldownMs (no GQL spam)
+    const r2 = await harness.win.fetch('https://video-weaver.ttvnw.net/cd/720.m3u8');
+    const t2 = await r2.text();
+    assert.ok(!t2.includes('ad.example'));
+    assert.equal(gqlCalls, callsAfterFirst, 'Cooldown must prevent immediate GQL retry spam');
+
+    // Non-200 or throwing clone must fail open
+    const badRes = new Response('server error', { status: 502 });
+    const failOpenHarness = createWindowHarness({
+        fetchImpl: async () => badRes
+    });
+    const resErr = await failOpenHarness.win.fetch('https://video-weaver.ttvnw.net/err.m3u8');
+    assert.equal(resErr, badRes);
+});

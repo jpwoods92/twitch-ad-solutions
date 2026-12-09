@@ -1,0 +1,1925 @@
+/// twitch-videoad.js
+(function() {
+    'use strict';
+
+    const GUARD_KEY = Symbol.for('twitch.videoad.strip.v1');
+    if (window[GUARD_KEY]) {
+        return;
+    }
+    try {
+        Object.defineProperty(window, GUARD_KEY, {
+            value: true,
+            configurable: false,
+            enumerable: false,
+            writable: false
+        });
+    } catch (_) {
+        window[GUARD_KEY] = true;
+    }
+
+    const CONFIG = {
+        backupPlayerTypes: [
+            'popout',
+            'embed',
+            'site',
+            'autoplay',
+            'picture-in-picture',
+            'thunderdome',
+            'frontpage'
+        ],
+        defaultClientId: 'kimne78kx3ncx6brgo4mv6wki5h1ko',
+        useBackupStreams: true,
+        allowCodecMismatchFallback: true,
+        forwardClientIntegrity: true,
+        backupTokenTtlMs: 12 * 60 * 1000,
+        backupRequestTimeoutMs: 4000,
+        backupRetryCooldownMs: 6000,
+        cleanPollsRequired: 1,
+        showStatusBanner: true,
+        recoverStalledVideo: true,
+        skipReloadOnHevc: true,
+        blobRevokeDelayMs: 10000,
+        maxCachedChannels: 16,
+        maxCachedVariantUrls: 256,
+        debug: false
+    };
+
+    const rawArgs = ['{{1}}', '{{2}}', '{{3}}'];
+    for (let i = 0; i < rawArgs.length; i++) {
+        const arg = String(rawArgs[i] || '').trim().toLowerCase();
+        if (!arg || arg.startsWith('{{')) {
+            continue;
+        }
+        if (arg === 'debug') {
+            CONFIG.debug = true;
+        } else if (arg === 'nobanner') {
+            CONFIG.showStatusBanner = false;
+        } else if (arg === 'strip-only') {
+            CONFIG.useBackupStreams = false;
+        }
+    }
+
+    const MSG_TAG = '__twitchAdStrip';
+
+    function createAdStripEngine(config, initialHeaders, realFetch, onStatus) {
+        const streamInfos = new Map();
+        const streamInfosByUrl = new Map();
+        const capturedHeaders = Object.assign(
+            { 'client-id': config.defaultClientId },
+            initialHeaders || {}
+        );
+
+        const PLAYBACK_ACCESS_TOKEN_QUERY = [
+            'query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) {',
+            '  streamPlaybackAccessToken(channelName: $login, params: {platform: "web", playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isLive) {',
+            '    value',
+            '    signature',
+            '    __typename',
+            '  }',
+            '  videoPlaybackAccessToken(id: $vodID, params: {platform: "web", playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isVod) {',
+            '    value',
+            '    signature',
+            '    __typename',
+            '  }',
+            '}'
+        ].join('\n');
+
+        const PLAYBACK_ACCESS_TOKEN_MOBILE_QUERY = [
+            'query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) {',
+            '  streamPlaybackAccessToken(channelName: $login, params: {platform: "mobile_web", playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isLive) {',
+            '    value',
+            '    signature',
+            '    __typename',
+            '  }',
+            '  videoPlaybackAccessToken(id: $vodID, params: {platform: "mobile_web", playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isVod) {',
+            '    value',
+            '    signature',
+            '    __typename',
+            '  }',
+            '}'
+        ].join('\n');
+
+        function logDebug() {
+            if (!config.debug) {
+                return;
+            }
+            try {
+                const args = ['[twitch-videoad]'];
+                for (let i = 0; i < arguments.length; i++) {
+                    args.push(arguments[i]);
+                }
+                console.log.apply(console, args);
+            } catch (_) {}
+        }
+
+        function emitStatus(status) {
+            if (typeof onStatus !== 'function') {
+                return;
+            }
+            try {
+                onStatus(status);
+            } catch (_) {}
+        }
+
+        function updateHeaders(nextHeaders) {
+            if (!nextHeaders || typeof nextHeaders !== 'object') {
+                return;
+            }
+            const allowed = [
+                'client-id',
+                'device-id',
+                'x-device-id',
+                'client-version',
+                'client-session-id',
+                'client-integrity'
+            ];
+            for (let i = 0; i < allowed.length; i++) {
+                const key = allowed[i];
+                if (typeof nextHeaders[key] === 'string' && nextHeaders[key]) {
+                    capturedHeaders[key] = nextHeaders[key];
+                }
+            }
+        }
+
+        function setBoundedMap(map, key, value, maxSize) {
+            if (map.has(key)) {
+                map.delete(key);
+            }
+            map.set(key, value);
+            while (map.size > maxSize) {
+                const oldestKey = map.keys().next().value;
+                if (oldestKey === undefined) {
+                    break;
+                }
+                map.delete(oldestKey);
+            }
+        }
+
+        function parseAttributes(str) {
+            const attrs = Object.create(null);
+            if (!str) {
+                return attrs;
+            }
+            const regex = /([A-Z0-9-]+)=("([^"]*)"|([^,]*))/g;
+            let match;
+            while ((match = regex.exec(str)) !== null) {
+                const key = match[1];
+                const val = match[3] !== undefined ? match[3] : match[4];
+                attrs[key] = val;
+            }
+            return attrs;
+        }
+
+        function getCodecFamily(codecs) {
+            const lower = String(codecs || '').toLowerCase();
+            if (lower.includes('av01')) {
+                return 'av01';
+            }
+            if (lower.includes('hvc1') || lower.includes('hev1')) {
+                return 'hevc';
+            }
+            if (lower.includes('avc1')) {
+                return 'avc';
+            }
+            return '';
+        }
+
+        function resolveUrl(rawUri, baseUrl) {
+            if (!rawUri) {
+                return rawUri;
+            }
+            try {
+                return new URL(rawUri, baseUrl).href;
+            } catch (_) {
+                return rawUri;
+            }
+        }
+
+        function parseMasterM3U8(text, baseUrl) {
+            const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+            const videoGroupNames = Object.create(null);
+            const variants = [];
+
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i].trim();
+                if (line.startsWith('#EXT-X-MEDIA:')) {
+                    const attrs = parseAttributes(line.slice('#EXT-X-MEDIA:'.length));
+                    if (attrs.TYPE === 'VIDEO' && attrs['GROUP-ID']) {
+                        videoGroupNames[attrs['GROUP-ID']] = attrs.NAME || attrs['GROUP-ID'];
+                    }
+                }
+            }
+
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i].trim();
+                if (!line.startsWith('#EXT-X-STREAM-INF:')) {
+                    continue;
+                }
+                const attrs = parseAttributes(line.slice('#EXT-X-STREAM-INF:'.length));
+                let uriLine = '';
+                for (let j = i + 1; j < lines.length; j++) {
+                    const candidate = lines[j].trim();
+                    if (!candidate) {
+                        continue;
+                    }
+                    if (!candidate.startsWith('#')) {
+                        uriLine = candidate;
+                        i = j;
+                    }
+                    break;
+                }
+                if (!uriLine) {
+                    continue;
+                }
+
+                const resolution = attrs.RESOLUTION || '';
+                let width = 0;
+                let height = 0;
+                if (resolution) {
+                    const parts = resolution.split('x');
+                    if (parts.length === 2) {
+                        width = parseInt(parts[0], 10) || 0;
+                        height = parseInt(parts[1], 10) || 0;
+                    }
+                }
+                const bandwidth = parseInt(attrs.BANDWIDTH, 10) || 0;
+                const frameRate = parseFloat(attrs['FRAME-RATE']) || 0;
+                const codecs = attrs.CODECS || '';
+                const codecFamily = getCodecFamily(codecs);
+                const video = attrs.VIDEO || '';
+                const name = videoGroupNames[video] || video || resolution || '';
+                const isAudioOnly =
+                    video === 'audio_only' ||
+                    name.toLowerCase() === 'audio only' ||
+                    (!resolution && !codecFamily);
+
+                variants.push({
+                    url: resolveUrl(uriLine, baseUrl),
+                    resolution: resolution,
+                    width: width,
+                    height: height,
+                    bandwidth: bandwidth,
+                    frameRate: frameRate,
+                    codecs: codecs,
+                    codecFamily: codecFamily,
+                    video: video,
+                    name: name,
+                    isAudioOnly: isAudioOnly
+                });
+            }
+
+            return variants;
+        }
+
+        function formatVariantLabel(variant) {
+            if (!variant) {
+                return '';
+            }
+            if (variant.isAudioOnly) {
+                return 'audio_only';
+            }
+            if (variant.height > 0) {
+                const fps = variant.frameRate >= 45 ? Math.round(variant.frameRate) : '';
+                return variant.height + 'p' + fps;
+            }
+            return variant.name || '';
+        }
+
+        function selectMatchingVariant(variants, targetVariant, allowCodecMismatch) {
+            if (!variants || variants.length === 0) {
+                return null;
+            }
+
+            if (targetVariant && targetVariant.isAudioOnly) {
+                const audioOnly = variants.find(function(v) { return v.isAudioOnly; });
+                return audioOnly ? { variant: audioOnly, codecMismatch: false } : null;
+            }
+
+            const nonAudio = variants.filter(function(v) { return !v.isAudioOnly; });
+            if (nonAudio.length === 0) {
+                return null;
+            }
+
+            if (!targetVariant) {
+                const avcList = nonAudio.filter(function(v) { return v.codecFamily === 'avc'; });
+                const pool = avcList.length > 0 ? avcList : nonAudio;
+                const sorted = pool.slice().sort(function(a, b) {
+                    if (b.height !== a.height) return b.height - a.height;
+                    if (b.frameRate !== a.frameRate) return b.frameRate - a.frameRate;
+                    return b.bandwidth - a.bandwidth;
+                });
+                return { variant: sorted[0], codecMismatch: false };
+            }
+
+            let pool = nonAudio;
+            let codecMismatch = false;
+            if (targetVariant.codecFamily) {
+                const sameCodec = nonAudio.filter(function(v) {
+                    return v.codecFamily === targetVariant.codecFamily;
+                });
+                if (sameCodec.length > 0) {
+                    pool = sameCodec;
+                } else if (!allowCodecMismatch) {
+                    return null;
+                } else {
+                    codecMismatch = true;
+                }
+            }
+
+            let candidates = pool;
+            const targetH = targetVariant.height || 0;
+            if (targetH > 0) {
+                const le = pool.filter(function(v) {
+                    return v.height > 0 && v.height <= targetH;
+                });
+                if (le.length > 0) {
+                    let maxH = 0;
+                    for (let i = 0; i < le.length; i++) {
+                        if (le[i].height > maxH) maxH = le[i].height;
+                    }
+                    candidates = le.filter(function(v) { return v.height === maxH; });
+                } else {
+                    const gt = pool.filter(function(v) { return v.height > targetH; });
+                    if (gt.length > 0) {
+                        let minH = Infinity;
+                        for (let i = 0; i < gt.length; i++) {
+                            if (gt[i].height < minH) minH = gt[i].height;
+                        }
+                        candidates = gt.filter(function(v) { return v.height === minH; });
+                    }
+                }
+            }
+
+            const targetFps = targetVariant.frameRate || 0;
+            if (candidates.length > 1 && targetFps > 0) {
+                const fpsLe = candidates.filter(function(v) {
+                    return v.frameRate > 0 && v.frameRate <= targetFps + 0.5;
+                });
+                const fpsPool = fpsLe.length > 0 ? fpsLe : candidates;
+                let bestDiff = Infinity;
+                for (let i = 0; i < fpsPool.length; i++) {
+                    const diff = Math.abs((fpsPool[i].frameRate || 0) - targetFps);
+                    if (diff < bestDiff) bestDiff = diff;
+                }
+                candidates = fpsPool.filter(function(v) {
+                    return Math.abs((v.frameRate || 0) - targetFps) <= bestDiff + 0.01;
+                });
+            }
+
+            if (candidates.length > 1) {
+                const targetBw = targetVariant.bandwidth || 0;
+                candidates = candidates.slice().sort(function(a, b) {
+                    return Math.abs(a.bandwidth - targetBw) - Math.abs(b.bandwidth - targetBw);
+                });
+            }
+
+            return { variant: candidates[0], codecMismatch: codecMismatch };
+        }
+
+        function isAdDateRangeLine(line) {
+            if (!line.startsWith('#EXT-X-DATERANGE:')) {
+                return false;
+            }
+            const attrs = parseAttributes(line.slice('#EXT-X-DATERANGE:'.length));
+            const cls = (attrs.CLASS || '').toLowerCase();
+            const id = (attrs.ID || '').toLowerCase();
+            if (
+                cls.includes('twitch-stitched-ad') ||
+                cls.includes('stitched-ad') ||
+                cls.includes('twitch-ad-quartz') ||
+                cls === 'twitch-ad' ||
+                cls.startsWith('twitch-ad-')
+            ) {
+                return true;
+            }
+            if (id.startsWith('stitched-ad') || id.startsWith('twitch-ad')) {
+                return true;
+            }
+            const keys = Object.keys(attrs);
+            for (let i = 0; i < keys.length; i++) {
+                if (keys[i].startsWith('X-TV-TWITCH-AD-')) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        function parseAdDateRanges(lines) {
+            const ranges = [];
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i].trim();
+                if (!isAdDateRangeLine(line)) {
+                    continue;
+                }
+                const attrs = parseAttributes(line.slice('#EXT-X-DATERANGE:'.length));
+                const startMs = attrs['START-DATE'] ? Date.parse(attrs['START-DATE']) : NaN;
+                if (Number.isNaN(startMs)) {
+                    continue;
+                }
+                let endMs = attrs['END-DATE'] ? Date.parse(attrs['END-DATE']) : NaN;
+                if (Number.isNaN(endMs)) {
+                    const durStr = attrs.DURATION || attrs['PLANNED-DURATION'];
+                    const durSec = durStr ? parseFloat(durStr) : NaN;
+                    if (!Number.isNaN(durSec) && durSec >= 0) {
+                        endMs = startMs + durSec * 1000;
+                    }
+                }
+                if (!Number.isNaN(endMs)) {
+                    ranges.push({ startMs: startMs, endMs: endMs });
+                }
+            }
+            return ranges;
+        }
+
+        function isAdCueTag(line) {
+            return (
+                line.startsWith('#EXT-X-SCTE35-OUT') ||
+                line.startsWith('#EXT-X-CUE-OUT') ||
+                line.startsWith('#EXT-X-CUE-IN') ||
+                line.startsWith('#EXT-X-TWITCH-AD')
+            );
+        }
+
+        function isAdUrl(uri) {
+            if (!uri) {
+                return false;
+            }
+            const lower = String(uri).toLowerCase();
+            return (
+                lower.includes('stitched-ad') ||
+                lower.includes('amazon-adsystem.com') ||
+                lower.includes('doubleclick.net') ||
+                lower.includes('googlesyndication.com') ||
+                lower.includes('/twitch-ad/') ||
+                /[?&]ad_id=/.test(lower)
+            );
+        }
+
+        function isAdExtInfTitle(title, hasAdContext) {
+            const trimmed = String(title || '').trim();
+            if (!trimmed) {
+                return false;
+            }
+            const lower = trimmed.toLowerCase();
+            if (lower === 'live') {
+                return false;
+            }
+            if (/^(?:amazon(?:\||$|\s)|stitched|twitch[-_]?ad|commercial|ad[-_]?pod|ssai)/i.test(trimmed)) {
+                return true;
+            }
+            if (hasAdContext) {
+                return true;
+            }
+            return false;
+        }
+
+        function isTimestampInAdRanges(ms, ranges) {
+            if (Number.isNaN(ms) || !ranges || ranges.length === 0) {
+                return false;
+            }
+            for (let i = 0; i < ranges.length; i++) {
+                if (ms >= ranges[i].startMs && ms < ranges[i].endMs) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        function extractRollType(lines) {
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i].trim();
+                if (!isAdDateRangeLine(line)) {
+                    continue;
+                }
+                const attrs = parseAttributes(line.slice('#EXT-X-DATERANGE:'.length));
+                const roll = (attrs['X-TV-TWITCH-AD-ROLL-TYPE'] || '').toUpperCase();
+                if (roll === 'MIDROLL' || roll === 'PREROLL') {
+                    return roll;
+                }
+            }
+            return null;
+        }
+
+        function parseMediaM3U8(text) {
+            const normalized = String(text || '').replace(/\r\n/g, '\n');
+            const rawLines = normalized.split('\n');
+            const adRanges = parseAdDateRanges(rawLines);
+            const rollType = extractRollType(rawLines);
+
+            const headerLines = [];
+            const segments = [];
+            const trailingLines = [];
+
+            let seenFirstSegmentBoundary = false;
+            let hadAdTags = adRanges.length > 0 || rollType !== null;
+            let isVod = false;
+            let inCueOut = false;
+            let currentMapTag = null;
+            let currentKeyTag = null;
+            let pendingTags = [];
+            let currentTitle = '';
+            let currentPdtMs = NaN;
+            let currentDiscontinuity = false;
+            let sawSegmentTagOrUri = false;
+
+            for (let i = 0; i < rawLines.length; i++) {
+                const line = rawLines[i].trim();
+                if (!line) {
+                    continue;
+                }
+                if (line === '#EXT-X-ENDLIST') {
+                    isVod = true;
+                    trailingLines.push({ line: line, isAdTag: false, kind: 'endlist' });
+                    continue;
+                }
+                if (line.startsWith('#EXT-X-TWITCH-PREFETCH:')) {
+                    const prefetchUri = line.slice('#EXT-X-TWITCH-PREFETCH:'.length).trim();
+                    trailingLines.push({
+                        line: line,
+                        isAdTag: isAdUrl(prefetchUri),
+                        kind: 'prefetch',
+                        uri: prefetchUri
+                    });
+                    continue;
+                }
+                if (line.startsWith('#EXT-X-PRELOAD-HINT:')) {
+                    trailingLines.push({ line: line, isAdTag: false, kind: 'preload' });
+                    continue;
+                }
+
+                if (isAdDateRangeLine(line)) {
+                    hadAdTags = true;
+                    if (!seenFirstSegmentBoundary) {
+                        headerLines.push({ line: line, isAdTag: true });
+                    } else {
+                        pendingTags.push({ line: line, isAdTag: true, kind: 'daterange' });
+                    }
+                    continue;
+                }
+
+                if (isAdCueTag(line)) {
+                    hadAdTags = true;
+                    if (
+                        line.startsWith('#EXT-X-SCTE35-OUT') ||
+                        line.startsWith('#EXT-X-CUE-OUT')
+                    ) {
+                        inCueOut = true;
+                    } else if (line.startsWith('#EXT-X-CUE-IN')) {
+                        inCueOut = false;
+                    }
+                    if (!seenFirstSegmentBoundary) {
+                        headerLines.push({ line: line, isAdTag: true });
+                    } else {
+                        pendingTags.push({ line: line, isAdTag: true, kind: 'cue' });
+                    }
+                    continue;
+                }
+
+                const isHeaderOnlyTag =
+                    line === '#EXTM3U' ||
+                    line.startsWith('#EXT-X-VERSION:') ||
+                    line.startsWith('#EXT-X-TARGETDURATION:') ||
+                    line.startsWith('#EXT-X-MEDIA-SEQUENCE:') ||
+                    line.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:') ||
+                    line.startsWith('#EXT-X-INDEPENDENT-SEGMENTS') ||
+                    line.startsWith('#EXT-X-TWITCH-INFO:') ||
+                    line.startsWith('#EXT-X-SERVER-CONTROL:') ||
+                    line.startsWith('#EXT-X-PART-INF:') ||
+                    line.startsWith('#EXT-X-PLAYLIST-TYPE:') ||
+                    (line.startsWith('#EXT-X-DATERANGE:') && !seenFirstSegmentBoundary);
+
+                if (isHeaderOnlyTag && !sawSegmentTagOrUri) {
+                    headerLines.push({ line: line, isAdTag: false });
+                    continue;
+                }
+
+                seenFirstSegmentBoundary = true;
+                sawSegmentTagOrUri = true;
+
+                if (line.startsWith('#')) {
+                    let kind = 'tag';
+                    let partUri = '';
+                    if (line.startsWith('#EXT-X-MAP:')) {
+                        currentMapTag = line;
+                        kind = 'map';
+                    } else if (line.startsWith('#EXT-X-KEY:')) {
+                        currentKeyTag = line;
+                        kind = 'key';
+                    } else if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+                        currentPdtMs = Date.parse(line.slice('#EXT-X-PROGRAM-DATE-TIME:'.length).trim());
+                        kind = 'pdt';
+                    } else if (line === '#EXT-X-DISCONTINUITY') {
+                        currentDiscontinuity = true;
+                        kind = 'discontinuity';
+                    } else if (line.startsWith('#EXTINF:')) {
+                        const commaIdx = line.indexOf(',');
+                        currentTitle = commaIdx !== -1 ? line.slice(commaIdx + 1) : '';
+                        kind = 'extinf';
+                    } else if (line.startsWith('#EXT-X-PART:')) {
+                        const attrs = parseAttributes(line.slice('#EXT-X-PART:'.length));
+                        partUri = attrs.URI || '';
+                        kind = 'part';
+                    }
+                    pendingTags.push({
+                        line: line,
+                        isAdTag: false,
+                        kind: kind,
+                        partUri: partUri,
+                        inCueOut: inCueOut,
+                        inAdRange: isTimestampInAdRanges(currentPdtMs, adRanges)
+                    });
+                    continue;
+                }
+
+                const titleTrimmed = String(currentTitle || '').trim();
+                const isExplicitLive = titleTrimmed.toLowerCase() === 'live';
+                const inAdRange = isTimestampInAdRanges(currentPdtMs, adRanges);
+                const hasAdContext = hadAdTags || inCueOut || inAdRange;
+                const isAd =
+                    isAdUrl(line) ||
+                    isAdExtInfTitle(currentTitle, hasAdContext) ||
+                    (inCueOut && !isExplicitLive) ||
+                    (inAdRange && !isExplicitLive);
+
+                segments.push({
+                    tags: pendingTags,
+                    uri: line,
+                    title: currentTitle,
+                    programDateTimeMs: currentPdtMs,
+                    hasDiscontinuityBefore: currentDiscontinuity,
+                    mapTag: currentMapTag,
+                    keyTag: currentKeyTag,
+                    inCueOut: inCueOut,
+                    isAd: isAd
+                });
+
+                pendingTags = [];
+                currentTitle = '';
+                currentPdtMs = NaN;
+                currentDiscontinuity = false;
+            }
+
+            for (let i = 0; i < pendingTags.length; i++) {
+                trailingLines.push(pendingTags[i]);
+            }
+
+            let liveSegmentCount = 0;
+            let adSegmentCount = 0;
+            for (let i = 0; i < segments.length; i++) {
+                if (segments[i].isAd) {
+                    adSegmentCount++;
+                } else {
+                    liveSegmentCount++;
+                }
+            }
+
+            return {
+                headerLines: headerLines,
+                segments: segments,
+                trailingLines: trailingLines,
+                hadAdTags: hadAdTags,
+                hasLiveSegments: liveSegmentCount > 0,
+                liveSegmentCount: liveSegmentCount,
+                adSegmentCount: adSegmentCount,
+                isVod: isVod,
+                endedInCueOut: inCueOut,
+                rollType: rollType
+            };
+        }
+
+        function detectAds(text, parsed, hasSeenCleanLive) {
+            const p = parsed || parseMediaM3U8(text);
+            const isMidroll =
+                p.rollType === 'MIDROLL' ||
+                (p.adSegmentCount > 0 && (p.hasLiveSegments || Boolean(hasSeenCleanLive)));
+
+            return {
+                hasAdTags: p.hadAdTags,
+                hasAdSegments: p.adSegmentCount > 0,
+                hasLiveSegments: p.hasLiveSegments,
+                isMidroll: isMidroll,
+                adSegmentCount: p.adSegmentCount,
+                liveSegmentCount: p.liveSegmentCount,
+                isVod: p.isVod
+            };
+        }
+
+        function resolvePlaylistUrls(text, baseUrl) {
+            if (!text || !baseUrl) {
+                return text;
+            }
+            const lines = String(text).replace(/\r\n/g, '\n').split('\n');
+            const out = new Array(lines.length);
+
+            for (let i = 0; i < lines.length; i++) {
+                const raw = lines[i];
+                const line = raw.trim();
+                if (!line) {
+                    out[i] = raw;
+                    continue;
+                }
+                if (line.startsWith('#EXT-X-TWITCH-PREFETCH:')) {
+                    const uri = line.slice('#EXT-X-TWITCH-PREFETCH:'.length).trim();
+                    out[i] = '#EXT-X-TWITCH-PREFETCH:' + resolveUrl(uri, baseUrl);
+                    continue;
+                }
+                if (
+                    line.startsWith('#EXT-X-MAP:') ||
+                    line.startsWith('#EXT-X-KEY:') ||
+                    line.startsWith('#EXT-X-PART:')
+                ) {
+                    out[i] = line.replace(/URI="([^"]+)"/, function(_, uri) {
+                        return 'URI="' + resolveUrl(uri, baseUrl) + '"';
+                    });
+                    continue;
+                }
+                if (line.startsWith('#')) {
+                    out[i] = raw;
+                    continue;
+                }
+                out[i] = resolveUrl(line, baseUrl);
+            }
+
+            return out.join('\n');
+        }
+
+        function stripAdsFromM3U8(text) {
+            const parsed = parseMediaM3U8(text);
+            const segments = parsed.segments;
+            const totalSegs = segments.length;
+
+            let firstLiveIdx = -1;
+            for (let i = 0; i < totalSegs; i++) {
+                if (!segments[i].isAd) {
+                    firstLiveIdx = i;
+                    break;
+                }
+            }
+
+            const leadingStrippedCount = firstLiveIdx === -1 ? totalSegs : firstLiveIdx;
+            let leadingStrippedDiscontinuities = 0;
+            for (let i = 0; i < leadingStrippedCount; i++) {
+                const seg = segments[i];
+                for (let t = 0; t < seg.tags.length; t++) {
+                    if (seg.tags[t].kind === 'discontinuity') {
+                        leadingStrippedDiscontinuities++;
+                    }
+                }
+            }
+
+            const out = [];
+            let hasDiscontinuitySequenceHeader = false;
+            for (let i = 0; i < parsed.headerLines.length; i++) {
+                const h = parsed.headerLines[i];
+                if (h.isAdTag) {
+                    continue;
+                }
+                if (h.line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+                    const seq = parseInt(h.line.slice('#EXT-X-MEDIA-SEQUENCE:'.length), 10) || 0;
+                    out.push('#EXT-X-MEDIA-SEQUENCE:' + (seq + leadingStrippedCount));
+                } else if (h.line.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE:')) {
+                    hasDiscontinuitySequenceHeader = true;
+                    const dseq = parseInt(h.line.slice('#EXT-X-DISCONTINUITY-SEQUENCE:'.length), 10) || 0;
+                    out.push('#EXT-X-DISCONTINUITY-SEQUENCE:' + (dseq + leadingStrippedDiscontinuities));
+                } else {
+                    out.push(h.line);
+                }
+            }
+            if (!hasDiscontinuitySequenceHeader && leadingStrippedDiscontinuities > 0) {
+                const insertIdx = out.length > 0 && out[0] === '#EXTM3U' ? 1 : 0;
+                out.splice(insertIdx, 0, '#EXT-X-DISCONTINUITY-SEQUENCE:' + leadingStrippedDiscontinuities);
+            }
+
+            let strippedCount = 0;
+            let keptCount = 0;
+            let seenLive = false;
+            let gapAfterLive = false;
+            let lastLiveMapTag = null;
+            let currentEmittedMapTag = null;
+            let adOverwroteMap = false;
+
+            for (let i = 0; i < totalSegs; i++) {
+                const seg = segments[i];
+                if (seg.isAd) {
+                    strippedCount++;
+                    if (seenLive) {
+                        gapAfterLive = true;
+                    }
+                    for (let t = 0; t < seg.tags.length; t++) {
+                        if (seg.tags[t].kind === 'map' && seg.tags[t].line !== lastLiveMapTag) {
+                            adOverwroteMap = true;
+                        }
+                    }
+                    continue;
+                }
+
+                const segLines = [];
+                let segHasDiscontinuity = false;
+                let segHasMap = false;
+
+                for (let t = 0; t < seg.tags.length; t++) {
+                    const tag = seg.tags[t];
+                    if (tag.isAdTag) {
+                        continue;
+                    }
+                    if (tag.kind === 'part' && isAdUrl(tag.partUri)) {
+                        continue;
+                    }
+                    if (tag.kind === 'discontinuity') {
+                        segHasDiscontinuity = true;
+                    }
+                    if (tag.kind === 'map') {
+                        segHasMap = true;
+                        lastLiveMapTag = tag.line;
+                        currentEmittedMapTag = tag.line;
+                    }
+                    segLines.push(tag.line);
+                }
+
+                let emittedDiscontinuityForSeg = false;
+                if (gapAfterLive) {
+                    const lastOutLine = out.length > 0 ? out[out.length - 1] : '';
+                    if (lastOutLine !== '#EXT-X-DISCONTINUITY') {
+                        out.push('#EXT-X-DISCONTINUITY');
+                    }
+                    emittedDiscontinuityForSeg = true;
+                    if (adOverwroteMap && lastLiveMapTag && !segHasMap) {
+                        out.push(lastLiveMapTag);
+                        currentEmittedMapTag = lastLiveMapTag;
+                    }
+                    gapAfterLive = false;
+                    adOverwroteMap = false;
+                }
+
+                if (seg.mapTag && !segHasMap && currentEmittedMapTag === null) {
+                    lastLiveMapTag = seg.mapTag;
+                }
+
+                for (let s = 0; s < segLines.length; s++) {
+                    if (segLines[s] === '#EXT-X-DISCONTINUITY') {
+                        if (
+                            emittedDiscontinuityForSeg ||
+                            (out.length > 0 && out[out.length - 1] === '#EXT-X-DISCONTINUITY')
+                        ) {
+                            continue;
+                        }
+                    }
+                    out.push(segLines[s]);
+                }
+                out.push(seg.uri);
+                seenLive = true;
+                keptCount++;
+            }
+
+            const lastOriginalWasAd = totalSegs > 0 && segments[totalSegs - 1].isAd;
+            for (let i = 0; i < parsed.trailingLines.length; i++) {
+                const tr = parsed.trailingLines[i];
+                if (tr.isAdTag) {
+                    continue;
+                }
+                if (tr.kind === 'prefetch') {
+                    if (lastOriginalWasAd || parsed.endedInCueOut || isAdUrl(tr.uri)) {
+                        continue;
+                    }
+                } else if (tr.kind === 'part') {
+                    if (
+                        lastOriginalWasAd ||
+                        parsed.endedInCueOut ||
+                        tr.inCueOut ||
+                        tr.inAdRange ||
+                        isAdUrl(tr.partUri)
+                    ) {
+                        continue;
+                    }
+                }
+                out.push(tr.line);
+            }
+
+            return {
+                text: out.join('\n') + '\n',
+                strippedCount: strippedCount,
+                keptCount: keptCount,
+                hadAdTags: parsed.hadAdTags
+            };
+        }
+
+        function fetchWithTimeout(url, options, timeoutMs) {
+            if (typeof AbortController !== 'function') {
+                return realFetch(url, options);
+            }
+            const controller = new AbortController();
+            const timer = setTimeout(function() {
+                try {
+                    controller.abort();
+                } catch (_) {}
+            }, timeoutMs);
+            const fetchOpts = Object.assign({}, options, { signal: controller.signal });
+            return realFetch(url, fetchOpts).finally(function() {
+                clearTimeout(timer);
+            });
+        }
+
+        function buildGqlHeaders(includeIntegrity) {
+            const headers = {
+                'Accept': '*/*',
+                'Content-Type': 'text/plain;charset=UTF-8',
+                'Client-ID': capturedHeaders['client-id'] || config.defaultClientId
+            };
+            if (capturedHeaders['device-id']) {
+                headers['Device-ID'] = capturedHeaders['device-id'];
+            }
+            if (capturedHeaders['x-device-id']) {
+                headers['X-Device-Id'] = capturedHeaders['x-device-id'];
+            }
+            if (capturedHeaders['client-version']) {
+                headers['Client-Version'] = capturedHeaders['client-version'];
+            }
+            if (capturedHeaders['client-session-id']) {
+                headers['Client-Session-Id'] = capturedHeaders['client-session-id'];
+            }
+            if (includeIntegrity && config.forwardClientIntegrity && capturedHeaders['client-integrity']) {
+                headers['Client-Integrity'] = capturedHeaders['client-integrity'];
+            }
+            return headers;
+        }
+
+        async function fetchPlaybackAccessToken(channelName, playerType) {
+            const query = playerType === 'mobile_web'
+                ? PLAYBACK_ACCESS_TOKEN_MOBILE_QUERY
+                : PLAYBACK_ACCESS_TOKEN_QUERY;
+            const body = JSON.stringify({
+                operationName: 'PlaybackAccessToken_Template',
+                query: query,
+                variables: {
+                    isLive: true,
+                    login: channelName,
+                    isVod: false,
+                    vodID: '',
+                    playerType: playerType
+                }
+            });
+
+            let res = await fetchWithTimeout(
+                'https://gql.twitch.tv/gql',
+                {
+                    method: 'POST',
+                    credentials: 'omit',
+                    headers: buildGqlHeaders(false),
+                    body: body
+                },
+                config.backupRequestTimeoutMs
+            );
+
+            if (
+                (res.status === 400 || res.status === 403) &&
+                config.forwardClientIntegrity &&
+                capturedHeaders['client-integrity']
+            ) {
+                res = await fetchWithTimeout(
+                    'https://gql.twitch.tv/gql',
+                    {
+                        method: 'POST',
+                        credentials: 'omit',
+                        headers: buildGqlHeaders(true),
+                        body: body
+                    },
+                    config.backupRequestTimeoutMs
+                );
+            }
+
+            if (!res.ok) {
+                return null;
+            }
+            const json = await res.json();
+            const token = json && json.data && json.data.streamPlaybackAccessToken;
+            if (!token || !token.value || !token.signature) {
+                return null;
+            }
+            return token;
+        }
+
+        async function fetchBackupMaster(channelName, playerType, accessToken, baseUsherParams) {
+            const url = new URL(
+                'https://usher.ttvnw.net/api/channel/hls/' + encodeURIComponent(channelName) + '.m3u8'
+            );
+            const skipParams = {
+                token: true,
+                sig: true,
+                p: true,
+                player_type: true,
+                play_session_id: true
+            };
+            if (baseUsherParams) {
+                baseUsherParams.forEach(function(value, key) {
+                    if (!skipParams[key]) {
+                        url.searchParams.set(key, value);
+                    }
+                });
+            }
+            url.searchParams.set('allow_source', 'true');
+            url.searchParams.set('allow_audio_only', 'true');
+            url.searchParams.set('fast_bread', 'true');
+            url.searchParams.set('player_backend', 'mediaplayer');
+            url.searchParams.set('playlist_include_framerate', 'true');
+            url.searchParams.set('reassignments_supported', 'true');
+            url.searchParams.set('cdm', 'wv');
+            if (!url.searchParams.has('supported_codecs')) {
+                url.searchParams.set('supported_codecs', 'av1,h265,h264');
+            }
+            url.searchParams.set('p', String(Math.floor(Math.random() * 9999999)));
+            url.searchParams.set('player_type', playerType);
+            url.searchParams.set('sig', accessToken.signature);
+            url.searchParams.set('token', accessToken.value);
+
+            const res = await fetchWithTimeout(
+                url.href,
+                { credentials: 'omit' },
+                config.backupRequestTimeoutMs
+            );
+            if (!res.ok) {
+                return null;
+            }
+            const text = await res.text();
+            const variants = parseMasterM3U8(text, url.href);
+            if (variants.length === 0) {
+                return null;
+            }
+            return { masterUrl: url.href, variants: variants };
+        }
+
+        async function fetchCleanMediaFromBackup(backupEntry, targetVariant) {
+            const match = selectMatchingVariant(
+                backupEntry.variants,
+                targetVariant,
+                config.allowCodecMismatchFallback
+            );
+            if (!match || !match.variant) {
+                return null;
+            }
+            const res = await fetchWithTimeout(
+                match.variant.url,
+                { credentials: 'omit' },
+                config.backupRequestTimeoutMs
+            );
+            if (!res.ok) {
+                return null;
+            }
+            const rawText = await res.text();
+            const parsed = parseMediaM3U8(rawText);
+            if (parsed.adSegmentCount > 0 || parsed.segments.length === 0) {
+                return null;
+            }
+            const cleanedText = parsed.hadAdTags ? stripAdsFromM3U8(rawText).text : rawText;
+            const resolved = resolvePlaylistUrls(cleanedText, res.url || match.variant.url);
+            return {
+                text: resolved,
+                playerType: backupEntry.playerType,
+                qualityLabel: formatVariantLabel(match.variant),
+                codecMismatch: match.codecMismatch
+            };
+        }
+
+        async function getCleanBackupPlaylist(info, targetVariant) {
+            if (!info || !info.channelName || info.isVod) {
+                return null;
+            }
+            const now = Date.now();
+            if (info.activeBackup && info.activeBackup.expiresAt > now) {
+                try {
+                    const cachedResult = await fetchCleanMediaFromBackup(info.activeBackup, targetVariant);
+                    if (cachedResult) {
+                        return cachedResult;
+                    }
+                } catch (_) {}
+                info.activeBackup = null;
+            }
+
+            if (now < info.nextBackupSearchAt) {
+                return null;
+            }
+
+            if (info.backupSearchPromise) {
+                const sharedBackup = await info.backupSearchPromise;
+                if (!sharedBackup || !sharedBackup.candidate) {
+                    return null;
+                }
+                return fetchCleanMediaFromBackup(sharedBackup.candidate, targetVariant);
+            }
+
+            const order = [];
+            if (info.lastWorkingPlayerType) {
+                order.push(info.lastWorkingPlayerType);
+            }
+            for (let i = 0; i < config.backupPlayerTypes.length; i++) {
+                const pt = config.backupPlayerTypes[i];
+                if (order.indexOf(pt) === -1) {
+                    order.push(pt);
+                }
+            }
+
+            info.backupSearchPromise = (async function() {
+                for (let i = 0; i < order.length; i++) {
+                    const playerType = order[i];
+                    try {
+                        const token = await fetchPlaybackAccessToken(info.channelName, playerType);
+                        if (!token) {
+                            continue;
+                        }
+                        const master = await fetchBackupMaster(
+                            info.channelName,
+                            playerType,
+                            token,
+                            info.usherParams
+                        );
+                        if (!master) {
+                            continue;
+                        }
+                        const candidate = {
+                            playerType: playerType,
+                            variants: master.variants,
+                            expiresAt: Date.now() + config.backupTokenTtlMs
+                        };
+                        const testMedia = await fetchCleanMediaFromBackup(candidate, targetVariant);
+                        if (testMedia) {
+                            info.activeBackup = candidate;
+                            info.lastWorkingPlayerType = playerType;
+                            info.nextBackupSearchAt = 0;
+                            logDebug('Using backup playerType:', playerType, testMedia.qualityLabel);
+                            return { candidate: candidate, initialResult: testMedia };
+                        }
+                    } catch (err) {
+                        logDebug('Backup playerType failed:', playerType, err && err.message);
+                    }
+                }
+                info.nextBackupSearchAt = Date.now() + config.backupRetryCooldownMs;
+                return null;
+            })();
+
+            try {
+                const found = await info.backupSearchPromise;
+                if (!found) {
+                    return null;
+                }
+                if (found.initialResult && targetVariant) {
+                    return found.initialResult;
+                }
+                return found.initialResult || fetchCleanMediaFromBackup(found.candidate, targetVariant);
+            } finally {
+                info.backupSearchPromise = null;
+            }
+        }
+
+        function buildModifiedResponse(originalResponse, url, newText) {
+            const headers = new Headers();
+            if (originalResponse && originalResponse.headers && typeof originalResponse.headers.forEach === 'function') {
+                originalResponse.headers.forEach(function(value, key) {
+                    const lower = key.toLowerCase();
+                    if (lower !== 'content-length' && lower !== 'content-encoding') {
+                        headers.set(key, value);
+                    }
+                });
+            }
+            if (!headers.has('content-type')) {
+                headers.set('content-type', 'application/vnd.apple.mpegurl');
+            }
+            const modified = new Response(newText, {
+                status: originalResponse ? originalResponse.status : 200,
+                statusText: originalResponse ? originalResponse.statusText : 'OK',
+                headers: headers
+            });
+            try {
+                Object.defineProperty(modified, 'url', {
+                    value: (originalResponse && originalResponse.url) || url,
+                    configurable: true
+                });
+            } catch (_) {}
+            return modified;
+        }
+
+        function extractRequestUrl(input) {
+            if (typeof input === 'string') {
+                return input;
+            }
+            if (input && typeof input.url === 'string') {
+                return input.url;
+            }
+            if (input && typeof input.href === 'string') {
+                return input.href;
+            }
+            return '';
+        }
+
+        function parseUsherUrl(urlStr) {
+            try {
+                const u = new URL(urlStr);
+                if (u.hostname !== 'usher.ttvnw.net') {
+                    return null;
+                }
+                const liveMatch = u.pathname.match(/^\/api\/channel\/hls\/([^/]+)\.m3u8$/);
+                if (liveMatch) {
+                    return {
+                        channelName: decodeURIComponent(liveMatch[1]).toLowerCase(),
+                        isVod: false,
+                        params: u.searchParams
+                    };
+                }
+                const vodMatch = u.pathname.match(/^\/vod\/([^/]+)\.m3u8$/);
+                if (vodMatch) {
+                    return {
+                        channelName: 'vod:' + decodeURIComponent(vodMatch[1]),
+                        isVod: true,
+                        params: u.searchParams
+                    };
+                }
+            } catch (_) {}
+            return null;
+        }
+
+        function isMediaPlaylistUrl(urlStr) {
+            try {
+                const u = new URL(urlStr);
+                if (u.hostname === 'usher.ttvnw.net') {
+                    return false;
+                }
+                const hostMatch =
+                    u.hostname === 'ttvnw.net' ||
+                    u.hostname.endsWith('.ttvnw.net') ||
+                    u.hostname === 'twitch.tv' ||
+                    u.hostname.endsWith('.twitch.tv');
+                if (!hostMatch) {
+                    return false;
+                }
+                return u.pathname.endsWith('.m3u8');
+            } catch (_) {
+                return false;
+            }
+        }
+
+        async function handleFetch(input, init) {
+            const urlStr = extractRequestUrl(input);
+            const usherMeta = parseUsherUrl(urlStr);
+
+            if (usherMeta) {
+                const response = await realFetch(input, init);
+                if (!response || !response.ok) {
+                    return response;
+                }
+                try {
+                    const text = await response.clone().text();
+                    const variants = parseMasterM3U8(text, response.url || urlStr);
+                    const hevcDetected = variants.some(function(v) {
+                        return v.codecFamily === 'hevc';
+                    });
+                    const info = {
+                        channelName: usherMeta.channelName,
+                        isVod: usherMeta.isVod,
+                        usherParams: usherMeta.params,
+                        variants: variants,
+                        hevcDetected: hevcDetected,
+                        activeBackup: null,
+                        lastWorkingPlayerType: null,
+                        nextBackupSearchAt: 0,
+                        backupSearchPromise: null,
+                        inAdBreak: false,
+                        hasSeenCleanLive: false,
+                        cleanPollStreak: 0
+                    };
+                    setBoundedMap(streamInfos, info.channelName, info, config.maxCachedChannels);
+                    for (let i = 0; i < variants.length; i++) {
+                        setBoundedMap(
+                            streamInfosByUrl,
+                            variants[i].url,
+                            { info: info, variant: variants[i] },
+                            config.maxCachedVariantUrls
+                        );
+                    }
+                    logDebug('Tracked master playlist for', info.channelName, 'variants:', variants.length);
+                } catch (err) {
+                    logDebug('Master parse error:', err && err.message);
+                }
+                return response;
+            }
+
+            if (isMediaPlaylistUrl(urlStr)) {
+                const response = await realFetch(input, init);
+                if (!response || !response.ok) {
+                    return response;
+                }
+                try {
+                    const rawText = await response.clone().text();
+                    const entry = streamInfosByUrl.get(urlStr) || streamInfosByUrl.get(response.url || '');
+                    const info = entry ? entry.info : null;
+                    const targetVariant = entry ? entry.variant : null;
+                    const parsed = parseMediaM3U8(rawText);
+                    const detection = detectAds(rawText, parsed, info ? info.hasSeenCleanLive : false);
+
+                    if (!detection.hasAdSegments && !detection.hasAdTags) {
+                        if (info) {
+                            if (detection.hasLiveSegments) {
+                                info.hasSeenCleanLive = true;
+                            }
+                            if (info.inAdBreak) {
+                                info.cleanPollStreak++;
+                                if (info.cleanPollStreak >= config.cleanPollsRequired) {
+                                    info.inAdBreak = false;
+                                    info.activeBackup = null;
+                                    info.cleanPollStreak = 0;
+                                    emitStatus({
+                                        state: 'clean',
+                                        recoveredFromAd: true,
+                                        channel: info.channelName,
+                                        isHevc: info.hevcDetected
+                                    });
+                                }
+                            }
+                        }
+                        return response;
+                    }
+
+                    if (!detection.hasAdSegments && detection.hasAdTags) {
+                        const strippedTagsOnly = stripAdsFromM3U8(rawText);
+                        if (info && info.inAdBreak) {
+                            info.cleanPollStreak++;
+                            if (info.cleanPollStreak >= config.cleanPollsRequired) {
+                                info.inAdBreak = false;
+                                info.activeBackup = null;
+                                info.cleanPollStreak = 0;
+                                emitStatus({
+                                    state: 'clean',
+                                    recoveredFromAd: true,
+                                    channel: info.channelName,
+                                    isHevc: info.hevcDetected
+                                });
+                            }
+                        }
+                        return buildModifiedResponse(response, urlStr, strippedTagsOnly.text);
+                    }
+
+                    if (info) {
+                        info.inAdBreak = true;
+                        info.cleanPollStreak = 0;
+                    }
+
+                    if (config.useBackupStreams && info && !info.isVod) {
+                        const backup = await getCleanBackupPlaylist(info, targetVariant);
+                        if (backup) {
+                            emitStatus({
+                                state: 'blocking',
+                                playerType: backup.playerType,
+                                qualityLabel: backup.qualityLabel,
+                                codecMismatch: backup.codecMismatch,
+                                channel: info.channelName,
+                                isHevc: info.hevcDetected
+                            });
+                            return buildModifiedResponse(response, urlStr, backup.text);
+                        }
+                    }
+
+                    const stripped = stripAdsFromM3U8(rawText);
+                    emitStatus({
+                        state: 'stripping',
+                        strippedCount: stripped.strippedCount,
+                        keptCount: stripped.keptCount,
+                        channel: info ? info.channelName : '',
+                        isHevc: info ? info.hevcDetected : false
+                    });
+                    return buildModifiedResponse(response, urlStr, stripped.text);
+                } catch (err) {
+                    logDebug('Media playlist fail-open:', err && err.message);
+                    return response;
+                }
+            }
+
+            return realFetch(input, init);
+        }
+
+        return {
+            handleFetch: handleFetch,
+            updateHeaders: updateHeaders,
+            parseMasterM3U8: parseMasterM3U8,
+            selectMatchingVariant: selectMatchingVariant,
+            parseMediaM3U8: parseMediaM3U8,
+            detectAds: detectAds,
+            stripAdsFromM3U8: stripAdsFromM3U8,
+            resolvePlaylistUrls: resolvePlaylistUrls
+        };
+    }
+
+    function workerBootstrap(msgTag, config, initialHeaders, engineFactory) {
+        const nativePostMessage = self.postMessage.bind(self);
+        const nativeFetch = self.fetch.bind(self);
+        const nativeAddEventListener = self.addEventListener.bind(self);
+        const nativeRemoveEventListener = self.removeEventListener.bind(self);
+
+        const engine = engineFactory(config, initialHeaders, nativeFetch, function(status) {
+            nativePostMessage(Object.assign({}, status, {
+                [msgTag]: true,
+                type: 'STATUS'
+            }));
+        });
+
+        self.fetch = function(input, init) {
+            return engine.handleFetch(input, init);
+        };
+
+        const wrappedListeners = new WeakMap();
+        self.addEventListener = function(type, listener, options) {
+            if (type === 'message' && (typeof listener === 'function' || (listener && typeof listener.handleEvent === 'function'))) {
+                let wrapped = wrappedListeners.get(listener);
+                if (!wrapped) {
+                    wrapped = function(event) {
+                        if (event && event.data && event.data[msgTag] === true) {
+                            return;
+                        }
+                        if (typeof listener === 'function') {
+                            return listener.call(this, event);
+                        }
+                        return listener.handleEvent(event);
+                    };
+                    wrappedListeners.set(listener, wrapped);
+                }
+                return nativeAddEventListener(type, wrapped, options);
+            }
+            return nativeAddEventListener(type, listener, options);
+        };
+
+        self.removeEventListener = function(type, listener, options) {
+            if (type === 'message' && listener && wrappedListeners.has(listener)) {
+                return nativeRemoveEventListener(type, wrappedListeners.get(listener), options);
+            }
+            return nativeRemoveEventListener(type, listener, options);
+        };
+
+        nativeAddEventListener('message', function(event) {
+            const data = event && event.data;
+            if (!data || data[msgTag] !== true) {
+                return;
+            }
+            if (data.type === 'UPDATE_HEADERS') {
+                engine.updateHeaders(data.headers);
+            }
+        });
+
+        try {
+            let userOnMessage = null;
+            const proto = Object.getPrototypeOf(self);
+            const desc =
+                Object.getOwnPropertyDescriptor(self, 'onmessage') ||
+                (proto && Object.getOwnPropertyDescriptor(proto, 'onmessage'));
+            if (desc && desc.set && desc.get) {
+                Object.defineProperty(self, 'onmessage', {
+                    configurable: true,
+                    enumerable: true,
+                    get: function() {
+                        return userOnMessage;
+                    },
+                    set: function(fn) {
+                        userOnMessage = typeof fn === 'function' ? fn : null;
+                        desc.set.call(self, userOnMessage ? function(event) {
+                            if (event && event.data && event.data[msgTag] === true) {
+                                return;
+                            }
+                            return userOnMessage.call(this, event);
+                        } : null);
+                    }
+                });
+            }
+        } catch (_) {}
+
+        return function notifyReady() {
+            nativePostMessage({
+                [msgTag]: true,
+                type: 'WORKER_READY'
+            });
+        };
+    }
+
+    const capturedHeaders = {
+        'client-id': CONFIG.defaultClientId
+    };
+    const activeWorkers = new Set();
+    const activeWrappedBlobUrls = new Set();
+    const pendingRevokes = new Map();
+    const nativeWorkerPostMessageMap = new WeakMap();
+
+    const NativeFetch = window.fetch.bind(window);
+    const NativeWorker = window.Worker;
+    const NativeRevokeObjectURL = URL.revokeObjectURL.bind(URL);
+
+    let lastBannerState = null;
+    let bannerAutoHideTimer = null;
+    let bannerElement = null;
+    let lastStallRecoveryAt = 0;
+
+    function getBannerElement() {
+        if (!CONFIG.showStatusBanner) {
+            return null;
+        }
+        const video = document.querySelector('video');
+        const container =
+            document.querySelector('.video-player__container') ||
+            document.querySelector('[data-a-target="video-player"]') ||
+            (video && video.parentElement) ||
+            document.body;
+        if (!container) {
+            return null;
+        }
+        if (!bannerElement) {
+            bannerElement = document.createElement('div');
+            bannerElement.setAttribute('data-twitch-adstrip-banner', 'true');
+            bannerElement.style.position = 'absolute';
+            bannerElement.style.top = '12px';
+            bannerElement.style.left = '12px';
+            bannerElement.style.zIndex = '2147483647';
+            bannerElement.style.padding = '4px 10px';
+            bannerElement.style.borderRadius = '4px';
+            bannerElement.style.background = 'rgba(24, 24, 27, 0.85)';
+            bannerElement.style.color = '#efeff1';
+            bannerElement.style.fontFamily = 'Inter, Roobert, "Helvetica Neue", Helvetica, Arial, sans-serif';
+            bannerElement.style.fontSize = '12px';
+            bannerElement.style.fontWeight = '600';
+            bannerElement.style.lineHeight = '16px';
+            bannerElement.style.pointerEvents = 'none';
+            bannerElement.style.display = 'none';
+        }
+        if (bannerElement.parentElement !== container) {
+            container.appendChild(bannerElement);
+        }
+        return bannerElement;
+    }
+
+    function updateStatusBanner(status) {
+        if (!status || !CONFIG.showStatusBanner) {
+            return;
+        }
+        if (bannerAutoHideTimer) {
+            clearTimeout(bannerAutoHideTimer);
+            bannerAutoHideTimer = null;
+        }
+        const el = getBannerElement();
+        if (!el) {
+            return;
+        }
+        if (status.state === 'clean') {
+            el.style.display = 'none';
+            lastBannerState = 'clean';
+            return;
+        }
+        let label = '';
+        if (status.state === 'blocking') {
+            const parts = [];
+            if (status.playerType) parts.push(status.playerType);
+            if (status.qualityLabel) parts.push(status.qualityLabel);
+            label = parts.length > 0 ? 'Ad blocked (' + parts.join(' \u00b7 ') + ')' : 'Ad blocked';
+        } else if (status.state === 'stripping') {
+            label = 'Skipping ad break...';
+        }
+        if (!label) {
+            return;
+        }
+        if (lastBannerState !== status.state || el.textContent !== label) {
+            el.textContent = label;
+        }
+        el.style.display = 'block';
+        lastBannerState = status.state;
+        bannerAutoHideTimer = setTimeout(function() {
+            if (bannerElement) {
+                bannerElement.style.display = 'none';
+            }
+        }, 12000);
+    }
+
+    function scheduleStallRecovery(status) {
+        if (!CONFIG.recoverStalledVideo || !status || !status.recoveredFromAd) {
+            return;
+        }
+        if (status.isHevc && CONFIG.skipReloadOnHevc) {
+            return;
+        }
+        setTimeout(function() {
+            try {
+                const video = document.querySelector('video');
+                if (!video || video.paused || video.ended) {
+                    return;
+                }
+                const t1 = video.currentTime;
+                setTimeout(function() {
+                    try {
+                        if (!video || video.paused || video.ended) {
+                            return;
+                        }
+                        const now = Date.now();
+                        if (now - lastStallRecoveryAt < 15000) {
+                            return;
+                        }
+                        if (Math.abs(video.currentTime - t1) < 0.05) {
+                            lastStallRecoveryAt = now;
+                            if (video.buffered && video.buffered.length > 0) {
+                                const end = video.buffered.end(video.buffered.length - 1);
+                                if (end - video.currentTime > 1.5) {
+                                    video.currentTime = Math.max(0, end - 0.5);
+                                }
+                            }
+                            video.pause();
+                            const playPromise = video.play();
+                            if (playPromise && typeof playPromise.catch === 'function') {
+                                playPromise.catch(function() {});
+                            }
+                        }
+                    } catch (_) {}
+                }, 2500);
+            } catch (_) {}
+        }, 3000);
+    }
+
+    function handleEngineStatus(status) {
+        updateStatusBanner(status);
+        scheduleStallRecovery(status);
+    }
+
+    const mainEngine = createAdStripEngine(CONFIG, capturedHeaders, NativeFetch, handleEngineStatus);
+
+    function flushPendingRevoke(blobUrl) {
+        activeWrappedBlobUrls.delete(blobUrl);
+        const timer = pendingRevokes.get(blobUrl);
+        if (timer) {
+            clearTimeout(timer);
+            pendingRevokes.delete(blobUrl);
+            try {
+                NativeRevokeObjectURL(blobUrl);
+            } catch (_) {}
+        }
+    }
+
+    URL.revokeObjectURL = function(url) {
+        const strUrl = String(url || '');
+        if (activeWrappedBlobUrls.has(strUrl)) {
+            if (!pendingRevokes.has(strUrl)) {
+                const timer = setTimeout(function() {
+                    pendingRevokes.delete(strUrl);
+                    activeWrappedBlobUrls.delete(strUrl);
+                    try {
+                        NativeRevokeObjectURL(strUrl);
+                    } catch (_) {}
+                }, CONFIG.blobRevokeDelayMs);
+                pendingRevokes.set(strUrl, timer);
+            }
+            return;
+        }
+        return NativeRevokeObjectURL(url);
+    };
+
+    function readHeadersFromRequest(input, init) {
+        const collected = Object.create(null);
+        const allowed = {
+            'client-id': true,
+            'device-id': true,
+            'x-device-id': true,
+            'client-version': true,
+            'client-session-id': true,
+            'client-integrity': true
+        };
+        function absorb(headersObj) {
+            if (!headersObj) {
+                return;
+            }
+            if (typeof headersObj.forEach === 'function') {
+                headersObj.forEach(function(value, key) {
+                    const lower = String(key).toLowerCase();
+                    if (allowed[lower] && typeof value === 'string' && value) {
+                        collected[lower] = value;
+                    }
+                });
+            } else if (Array.isArray(headersObj)) {
+                for (let i = 0; i < headersObj.length; i++) {
+                    const pair = headersObj[i];
+                    if (Array.isArray(pair) && pair.length >= 2) {
+                        const lower = String(pair[0]).toLowerCase();
+                        if (allowed[lower] && typeof pair[1] === 'string' && pair[1]) {
+                            collected[lower] = pair[1];
+                        }
+                    }
+                }
+            } else if (typeof headersObj === 'object') {
+                const keys = Object.keys(headersObj);
+                for (let i = 0; i < keys.length; i++) {
+                    const lower = keys[i].toLowerCase();
+                    const value = headersObj[keys[i]];
+                    if (allowed[lower] && typeof value === 'string' && value) {
+                        collected[lower] = value;
+                    }
+                }
+            }
+        }
+        if (input && typeof input === 'object' && input.headers) {
+            absorb(input.headers);
+        }
+        if (init && init.headers) {
+            absorb(init.headers);
+        }
+        return collected;
+    }
+
+    function propagateHeaders(nextHeaders) {
+        let changed = false;
+        const keys = Object.keys(nextHeaders);
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            if (capturedHeaders[k] !== nextHeaders[k]) {
+                capturedHeaders[k] = nextHeaders[k];
+                changed = true;
+            }
+        }
+        if (!changed) {
+            return;
+        }
+        mainEngine.updateHeaders(capturedHeaders);
+        activeWorkers.forEach(function(worker) {
+            const post = nativeWorkerPostMessageMap.get(worker);
+            if (post) {
+                try {
+                    post({
+                        [MSG_TAG]: true,
+                        type: 'UPDATE_HEADERS',
+                        headers: Object.assign({}, capturedHeaders)
+                    });
+                } catch (_) {}
+            }
+        });
+    }
+
+    window.fetch = function(input, init) {
+        let urlStr = '';
+        if (typeof input === 'string') {
+            urlStr = input;
+        } else if (input && typeof input.url === 'string') {
+            urlStr = input.url;
+        } else if (input && typeof input.href === 'string') {
+            urlStr = input.href;
+        }
+
+        try {
+            if (urlStr) {
+                const parsedUrl = new URL(urlStr, window.location.href);
+                if (parsedUrl.hostname === 'gql.twitch.tv') {
+                    const extracted = readHeadersFromRequest(input, init);
+                    propagateHeaders(extracted);
+                }
+            }
+        } catch (_) {}
+
+        return mainEngine.handleFetch(input, init);
+    };
+
+    if (typeof NativeWorker === 'function') {
+        class PatchedWorker extends NativeWorker {
+            constructor(scriptURL, options) {
+                const rawUrl = scriptURL && typeof scriptURL === 'object' && typeof scriptURL.href === 'string'
+                    ? scriptURL.href
+                    : String(scriptURL);
+
+                let resolvedUrl = rawUrl;
+                try {
+                    resolvedUrl = new URL(rawUrl, window.location.href).href;
+                } catch (_) {}
+
+                let finalUrl = scriptURL;
+                let wrappedSourceUrl = '';
+                const isModule = Boolean(options && options.type === 'module');
+
+                try {
+                    const bootstrapPrefix =
+                        'const __notifyReady = (' +
+                        workerBootstrap.toString() +
+                        ')(' +
+                        JSON.stringify(MSG_TAG) + ',' +
+                        JSON.stringify(CONFIG) + ',' +
+                        JSON.stringify(capturedHeaders) + ',' +
+                        createAdStripEngine.toString() +
+                        ');\n';
+
+                    const loaderTail = isModule
+                        ? 'import(' + JSON.stringify(resolvedUrl) + ').finally(__notifyReady).catch(function(e){setTimeout(function(){throw e;},0);});\n'
+                        : 'try{importScripts(' + JSON.stringify(resolvedUrl) + ');}finally{__notifyReady();}\n';
+
+                    const blob = new Blob([bootstrapPrefix + loaderTail], { type: 'text/javascript' });
+                    wrappedSourceUrl = URL.createObjectURL(blob);
+                    finalUrl = wrappedSourceUrl;
+                    if (resolvedUrl.startsWith('blob:')) {
+                        activeWrappedBlobUrls.add(resolvedUrl);
+                    }
+                } catch (_) {
+                    finalUrl = scriptURL;
+                    wrappedSourceUrl = '';
+                }
+
+                super(finalUrl, options);
+
+                const workerInstance = this;
+                const nativePost = NativeWorker.prototype.postMessage.bind(workerInstance);
+                const nativeAdd = NativeWorker.prototype.addEventListener.bind(workerInstance);
+                const nativeRemove = NativeWorker.prototype.removeEventListener.bind(workerInstance);
+                const nativeTerminate = NativeWorker.prototype.terminate.bind(workerInstance);
+
+                nativeWorkerPostMessageMap.set(workerInstance, nativePost);
+                activeWorkers.add(workerInstance);
+
+                const listenerMap = new WeakMap();
+                let userOnMessage = null;
+
+                nativeAdd('message', function(event) {
+                    const data = event && event.data;
+                    if (!data || data[MSG_TAG] !== true) {
+                        return;
+                    }
+                    if (data.type === 'WORKER_READY') {
+                        if (resolvedUrl.startsWith('blob:')) {
+                            flushPendingRevoke(resolvedUrl);
+                        }
+                        if (wrappedSourceUrl) {
+                            try {
+                                NativeRevokeObjectURL(wrappedSourceUrl);
+                            } catch (_) {}
+                        }
+                        try {
+                            nativePost({
+                                [MSG_TAG]: true,
+                                type: 'UPDATE_HEADERS',
+                                headers: Object.assign({}, capturedHeaders)
+                            });
+                        } catch (_) {}
+                    } else if (data.type === 'STATUS') {
+                        handleEngineStatus(data);
+                    }
+                });
+
+                workerInstance.addEventListener = function(type, listener, listenerOptions) {
+                    if (
+                        type === 'message' &&
+                        (typeof listener === 'function' || (listener && typeof listener.handleEvent === 'function'))
+                    ) {
+                        let wrapped = listenerMap.get(listener);
+                        if (!wrapped) {
+                            wrapped = function(event) {
+                                if (event && event.data && event.data[MSG_TAG] === true) {
+                                    return;
+                                }
+                                if (typeof listener === 'function') {
+                                    return listener.call(this, event);
+                                }
+                                return listener.handleEvent(event);
+                            };
+                            listenerMap.set(listener, wrapped);
+                        }
+                        return nativeAdd(type, wrapped, listenerOptions);
+                    }
+                    return nativeAdd(type, listener, listenerOptions);
+                };
+
+                workerInstance.removeEventListener = function(type, listener, listenerOptions) {
+                    if (type === 'message' && listener && listenerMap.has(listener)) {
+                        return nativeRemove(type, listenerMap.get(listener), listenerOptions);
+                    }
+                    return nativeRemove(type, listener, listenerOptions);
+                };
+
+                try {
+                    const protoDesc = Object.getOwnPropertyDescriptor(NativeWorker.prototype, 'onmessage');
+                    if (protoDesc && protoDesc.set) {
+                        Object.defineProperty(workerInstance, 'onmessage', {
+                            configurable: true,
+                            enumerable: true,
+                            get: function() {
+                                return userOnMessage;
+                            },
+                            set: function(fn) {
+                                userOnMessage = typeof fn === 'function' ? fn : null;
+                                protoDesc.set.call(workerInstance, userOnMessage ? function(event) {
+                                    if (event && event.data && event.data[MSG_TAG] === true) {
+                                        return;
+                                    }
+                                    return userOnMessage.call(this, event);
+                                } : null);
+                            }
+                        });
+                    }
+                } catch (_) {}
+
+                workerInstance.terminate = function() {
+                    activeWorkers.delete(workerInstance);
+                    if (resolvedUrl.startsWith('blob:')) {
+                        flushPendingRevoke(resolvedUrl);
+                    }
+                    if (wrappedSourceUrl) {
+                        try {
+                            NativeRevokeObjectURL(wrappedSourceUrl);
+                        } catch (_) {}
+                    }
+                    return nativeTerminate();
+                };
+            }
+        }
+
+        window.Worker = PatchedWorker;
+    }
+})();
