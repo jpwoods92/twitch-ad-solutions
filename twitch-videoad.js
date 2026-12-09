@@ -16,13 +16,15 @@
         window[GUARD_KEY] = true;
     }
     const CONFIG = {
-        backupPlayerTypes: [
-            'site',
-            'popout',
-            'embed',
-            'picture-in-picture',
-            'thunderdome',
-            'frontpage'
+        backupProfiles: [
+            { playerType: 'embed', platform: 'web' },
+            { playerType: 'popout', platform: 'web' },
+            { playerType: 'autoplay', platform: 'web' },
+            { playerType: 'picture-in-picture', platform: 'web' },
+            { playerType: 'site', platform: 'android' },
+            { playerType: 'site', platform: 'ios' },
+            { playerType: 'site', platform: 'mobile_web' },
+            { playerType: 'thunderdome', platform: 'web' }
         ],
         defaultClientId: 'kimne78kx3ncx6brgo4mv6wki5h1ko',
         useBackupStreams: true,
@@ -63,34 +65,40 @@
             { 'client-id': config.defaultClientId },
             initialHeaders || {}
         );
-        const PLAYBACK_ACCESS_TOKEN_QUERY = [
-            'query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) {',
-            '  streamPlaybackAccessToken(channelName: $login, params: {platform: "web", playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isLive) {',
-            '    value',
-            '    signature',
-            '    __typename',
-            '  }',
-            '  videoPlaybackAccessToken(id: $vodID, params: {platform: "web", playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isVod) {',
-            '    value',
-            '    signature',
-            '    __typename',
-            '  }',
-            '}'
-        ].join('\n');
-        const PLAYBACK_ACCESS_TOKEN_MOBILE_QUERY = [
-            'query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) {',
-            '  streamPlaybackAccessToken(channelName: $login, params: {platform: "mobile_web", playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isLive) {',
-            '    value',
-            '    signature',
-            '    __typename',
-            '  }',
-            '  videoPlaybackAccessToken(id: $vodID, params: {platform: "mobile_web", playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isVod) {',
-            '    value',
-            '    signature',
-            '    __typename',
-            '  }',
-            '}'
-        ].join('\n');
+        function getProfileKey(profile) {
+            if (!profile) {
+                return '';
+            }
+            const platform = profile.platform || 'web';
+            return platform === 'web' ? profile.playerType : platform + ':' + profile.playerType;
+        }
+        function generateDeviceId() {
+            const chars = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+            let out = '';
+            for (let i = 0; i < 32; i++) {
+                out += chars.charAt(Math.floor(Math.random() * chars.length));
+            }
+            return out;
+        }
+        function buildPlaybackAccessTokenQuery(platform) {
+            const allowed = { web: true, mobile_web: true, android: true, ios: true };
+            const safePlatform = allowed[platform] ? platform : 'web';
+            const platformLiteral = JSON.stringify(safePlatform);
+            return [
+                'query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) {',
+                '  streamPlaybackAccessToken(channelName: $login, params: {platform: ' + platformLiteral + ', playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isLive) {',
+                '    value',
+                '    signature',
+                '    __typename',
+                '  }',
+                '  videoPlaybackAccessToken(id: $vodID, params: {platform: ' + platformLiteral + ', playerBackend: "mediaplayer", playerType: $playerType}) @include(if: $isVod) {',
+                '    value',
+                '    signature',
+                '    __typename',
+                '  }',
+                '}'
+            ].join('\n');
+        }
         function logDebug() {
             if (!config.debug) {
                 return;
@@ -155,7 +163,7 @@
                 variants: variants,
                 hevcDetected: Boolean(masterPayload.hevcDetected),
                 activeBackup: existing ? existing.activeBackup : null,
-                lastWorkingPlayerType: existing ? existing.lastWorkingPlayerType : null,
+                lastWorkingProfile: existing ? existing.lastWorkingProfile : null,
                 nextBackupSearchAt: existing ? existing.nextBackupSearchAt : 0,
                 backupSearchPromise: null,
                 inAdBreak: existing ? existing.inAdBreak : false,
@@ -388,6 +396,57 @@
                 });
             }
             return { variant: candidates[0], codecMismatch: codecMismatch };
+        }
+        function selectLowResVariant(variants, excludeUrl, targetCodecFamily, allowCodecMismatch) {
+            if (!variants || variants.length === 0) {
+                return null;
+            }
+            const nonAudio = variants.filter(function(v) {
+                return !v.isAudioOnly && v.url !== excludeUrl;
+            });
+            if (nonAudio.length === 0) {
+                return null;
+            }
+            let pool = nonAudio;
+            let codecMismatch = false;
+            if (targetCodecFamily) {
+                const sameCodec = nonAudio.filter(function(v) {
+                    return v.codecFamily === targetCodecFamily;
+                });
+                if (sameCodec.length > 0) {
+                    pool = sameCodec;
+                } else if (!allowCodecMismatch) {
+                    return null;
+                } else {
+                    codecMismatch = true;
+                }
+            }
+            const under480 = pool.filter(function(v) {
+                return v.height > 0 && v.height <= 480;
+            });
+            let chosenPool = under480;
+            if (under480.length > 0) {
+                let maxH = 0;
+                for (let i = 0; i < under480.length; i++) {
+                    if (under480[i].height > maxH) maxH = under480[i].height;
+                }
+                chosenPool = under480.filter(function(v) { return v.height === maxH; });
+            } else {
+                const withH = pool.filter(function(v) { return v.height > 0; });
+                if (withH.length > 0) {
+                    let minH = Infinity;
+                    for (let i = 0; i < withH.length; i++) {
+                        if (withH[i].height < minH) minH = withH[i].height;
+                    }
+                    chosenPool = withH.filter(function(v) { return v.height === minH; });
+                } else {
+                    chosenPool = pool;
+                }
+            }
+            const sorted = chosenPool.slice().sort(function(a, b) {
+                return (a.bandwidth || 0) - (b.bandwidth || 0);
+            });
+            return { variant: sorted[0], codecMismatch: codecMismatch };
         }
         function isAdDateRangeLine(line) {
             if (!line.startsWith('#EXT-X-DATERANGE:')) {
@@ -890,33 +949,24 @@
                 clearTimeout(timer);
             });
         }
-        function buildGqlHeaders(includeIntegrity) {
+        function buildGqlHeaders(includeIntegrity, backupDeviceId) {
             const headers = {
                 'Accept': '*/*',
                 'Content-Type': 'text/plain;charset=UTF-8',
-                'Client-ID': capturedHeaders['client-id'] || config.defaultClientId
+                'Client-ID': capturedHeaders['client-id'] || config.defaultClientId,
+                'X-Device-Id': backupDeviceId || generateDeviceId()
             };
-            if (capturedHeaders['device-id']) {
-                headers['Device-ID'] = capturedHeaders['device-id'];
-            }
-            if (capturedHeaders['x-device-id']) {
-                headers['X-Device-Id'] = capturedHeaders['x-device-id'];
-            }
             if (capturedHeaders['client-version']) {
                 headers['Client-Version'] = capturedHeaders['client-version'];
-            }
-            if (capturedHeaders['client-session-id']) {
-                headers['Client-Session-Id'] = capturedHeaders['client-session-id'];
             }
             if (includeIntegrity && config.forwardClientIntegrity && capturedHeaders['client-integrity']) {
                 headers['Client-Integrity'] = capturedHeaders['client-integrity'];
             }
             return headers;
         }
-        async function fetchPlaybackAccessToken(channelName, playerType) {
-            const query = playerType === 'mobile_web'
-                ? PLAYBACK_ACCESS_TOKEN_MOBILE_QUERY
-                : PLAYBACK_ACCESS_TOKEN_QUERY;
+        async function fetchPlaybackAccessToken(channelName, profile, backupDeviceId) {
+            const profileKey = getProfileKey(profile);
+            const query = buildPlaybackAccessTokenQuery(profile.platform);
             const body = JSON.stringify({
                 operationName: 'PlaybackAccessToken_Template',
                 query: query,
@@ -925,7 +975,7 @@
                     login: channelName,
                     isVod: false,
                     vodID: '',
-                    playerType: playerType
+                    playerType: profile.playerType
                 }
             });
             let res = await fetchWithTimeout(
@@ -933,7 +983,7 @@
                 {
                     method: 'POST',
                     credentials: 'omit',
-                    headers: buildGqlHeaders(false),
+                    headers: buildGqlHeaders(false, backupDeviceId),
                     body: body
                 },
                 config.backupRequestTimeoutMs
@@ -948,7 +998,7 @@
                     {
                         method: 'POST',
                         credentials: 'omit',
-                        headers: buildGqlHeaders(true),
+                        headers: buildGqlHeaders(true, backupDeviceId),
                         body: body
                     },
                     config.backupRequestTimeoutMs
@@ -958,7 +1008,7 @@
                 emitStatus({
                     state: 'diag',
                     event: 'backup_attempt',
-                    playerType: playerType,
+                    playerType: profileKey,
                     stage: 'gql',
                     ok: false,
                     httpStatus: res.status
@@ -971,7 +1021,7 @@
                 emitStatus({
                     state: 'diag',
                     event: 'backup_attempt',
-                    playerType: playerType,
+                    playerType: profileKey,
                     stage: 'gql_empty',
                     ok: false,
                     httpStatus: res.status
@@ -980,24 +1030,15 @@
             }
             return token;
         }
-        async function fetchBackupMaster(channelName, playerType, accessToken, baseUsherParams) {
+        async function fetchBackupMaster(channelName, profile, accessToken, baseUsherParams) {
+            const profileKey = getProfileKey(profile);
             const url = new URL(
                 'https://usher.ttvnw.net/api/channel/hls/' + encodeURIComponent(channelName) + '.m3u8'
             );
-            const skipParams = {
-                token: true,
-                sig: true,
-                p: true,
-                player_type: true,
-                play_session_id: true
-            };
-            if (baseUsherParams) {
-                baseUsherParams.forEach(function(value, key) {
-                    if (!skipParams[key]) {
-                        url.searchParams.set(key, value);
-                    }
-                });
-            }
+            const supportedCodecs =
+                baseUsherParams && typeof baseUsherParams.get === 'function'
+                    ? baseUsherParams.get('supported_codecs')
+                    : '';
             url.searchParams.set('allow_source', 'true');
             url.searchParams.set('allow_audio_only', 'true');
             url.searchParams.set('fast_bread', 'true');
@@ -1005,11 +1046,10 @@
             url.searchParams.set('playlist_include_framerate', 'true');
             url.searchParams.set('reassignments_supported', 'true');
             url.searchParams.set('cdm', 'wv');
-            if (!url.searchParams.has('supported_codecs')) {
-                url.searchParams.set('supported_codecs', 'av1,h265,h264');
-            }
+            url.searchParams.set('supported_codecs', supportedCodecs || 'av1,h265,h264');
             url.searchParams.set('p', String(Math.floor(Math.random() * 9999999)));
-            url.searchParams.set('player_type', playerType);
+            url.searchParams.set('platform', profile.platform || 'web');
+            url.searchParams.set('player_type', profile.playerType);
             url.searchParams.set('sig', accessToken.signature);
             url.searchParams.set('token', accessToken.value);
             const res = await fetchWithTimeout(
@@ -1021,7 +1061,7 @@
                 emitStatus({
                     state: 'diag',
                     event: 'backup_attempt',
-                    playerType: playerType,
+                    playerType: profileKey,
                     stage: 'usher',
                     ok: false,
                     httpStatus: res.status
@@ -1034,7 +1074,7 @@
                 emitStatus({
                     state: 'diag',
                     event: 'backup_attempt',
-                    playerType: playerType,
+                    playerType: profileKey,
                     stage: 'usher_empty',
                     ok: false,
                     httpStatus: res.status
@@ -1043,7 +1083,29 @@
             }
             return { masterUrl: url.href, variants: variants };
         }
+        async function inspectBackupVariant(matchObj) {
+            const res = await fetchWithTimeout(
+                matchObj.variant.url,
+                { credentials: 'omit' },
+                config.backupRequestTimeoutMs
+            );
+            if (!res.ok) {
+                return { ok: false, stage: 'media', httpStatus: res.status };
+            }
+            const rawText = await res.text();
+            const parsed = parseMediaM3U8(rawText);
+            return {
+                ok: true,
+                httpStatus: res.status,
+                rawText: rawText,
+                parsed: parsed,
+                resUrl: res.url || matchObj.variant.url,
+                variant: matchObj.variant,
+                codecMismatch: matchObj.codecMismatch
+            };
+        }
         async function fetchCleanMediaFromBackup(backupEntry, targetVariant) {
+            const profileKey = backupEntry.profileKey;
             const match = selectMatchingVariant(
                 backupEntry.variants,
                 targetVariant,
@@ -1053,52 +1115,101 @@
                 emitStatus({
                     state: 'diag',
                     event: 'backup_attempt',
-                    playerType: backupEntry.playerType,
+                    playerType: profileKey,
                     stage: 'variant_match',
                     ok: false,
                     httpStatus: 0
                 });
                 return null;
             }
-            const res = await fetchWithTimeout(
-                match.variant.url,
-                { credentials: 'omit' },
-                config.backupRequestTimeoutMs
-            );
-            if (!res.ok) {
-                emitStatus({
-                    state: 'diag',
-                    event: 'backup_attempt',
-                    playerType: backupEntry.playerType,
-                    stage: 'media',
-                    ok: false,
-                    httpStatus: res.status
-                });
-                return null;
+            const primaryAttempt = await inspectBackupVariant(match);
+            if (primaryAttempt.ok && primaryAttempt.parsed.adSegmentCount === 0 && primaryAttempt.parsed.segments.length > 0) {
+                const cleanedText = primaryAttempt.parsed.hadAdTags
+                    ? stripAdsFromM3U8(primaryAttempt.rawText).text
+                    : primaryAttempt.rawText;
+                return {
+                    clean: true,
+                    partial: false,
+                    text: resolvePlaylistUrls(cleanedText, primaryAttempt.resUrl),
+                    playerType: profileKey,
+                    qualityLabel: formatVariantLabel(primaryAttempt.variant),
+                    codecMismatch: primaryAttempt.codecMismatch,
+                    adSegmentCount: 0,
+                    liveSegmentCount: primaryAttempt.parsed.liveSegmentCount
+                };
             }
-            const rawText = await res.text();
-            const parsed = parseMediaM3U8(rawText);
-            if (parsed.adSegmentCount > 0 || parsed.segments.length === 0) {
-                emitStatus({
-                    state: 'diag',
-                    event: 'backup_attempt',
-                    playerType: backupEntry.playerType,
-                    stage: parsed.adSegmentCount > 0 ? 'media_ad' : 'media_empty',
-                    ok: false,
-                    httpStatus: res.status
-                });
-                return null;
+            let bestPartial = primaryAttempt.ok && primaryAttempt.parsed.liveSegmentCount > 0
+                ? primaryAttempt
+                : null;
+            if (!targetVariant || !targetVariant.isAudioOnly) {
+                const lowMatch = selectLowResVariant(
+                    backupEntry.variants,
+                    match.variant.url,
+                    targetVariant ? targetVariant.codecFamily : '',
+                    config.allowCodecMismatchFallback
+                );
+                if (lowMatch && lowMatch.variant) {
+                    const lowAttempt = await inspectBackupVariant(lowMatch);
+                    if (lowAttempt.ok && lowAttempt.parsed.adSegmentCount === 0 && lowAttempt.parsed.segments.length > 0) {
+                        const cleanedLow = lowAttempt.parsed.hadAdTags
+                            ? stripAdsFromM3U8(lowAttempt.rawText).text
+                            : lowAttempt.rawText;
+                        return {
+                            clean: true,
+                            partial: false,
+                            text: resolvePlaylistUrls(cleanedLow, lowAttempt.resUrl),
+                            playerType: profileKey,
+                            qualityLabel: formatVariantLabel(lowAttempt.variant),
+                            codecMismatch: lowAttempt.codecMismatch,
+                            adSegmentCount: 0,
+                            liveSegmentCount: lowAttempt.parsed.liveSegmentCount
+                        };
+                    }
+                    if (
+                        lowAttempt.ok &&
+                        lowAttempt.parsed.liveSegmentCount > 0 &&
+                        (!bestPartial || lowAttempt.parsed.liveSegmentCount > bestPartial.parsed.liveSegmentCount)
+                    ) {
+                        bestPartial = lowAttempt;
+                    }
+                }
             }
-            const cleanedText = parsed.hadAdTags ? stripAdsFromM3U8(rawText).text : rawText;
-            const resolved = resolvePlaylistUrls(cleanedText, res.url || match.variant.url);
-            return {
-                text: resolved,
-                playerType: backupEntry.playerType,
-                qualityLabel: formatVariantLabel(match.variant),
-                codecMismatch: match.codecMismatch
-            };
+            const failStage = !primaryAttempt.ok
+                ? primaryAttempt.stage
+                : (primaryAttempt.parsed.adSegmentCount > 0 ? 'media_ad' : 'media_empty');
+            const failStatus = primaryAttempt.httpStatus || 0;
+            const adCount = bestPartial
+                ? bestPartial.parsed.adSegmentCount
+                : (primaryAttempt.ok ? primaryAttempt.parsed.adSegmentCount : 0);
+            const liveCount = bestPartial
+                ? bestPartial.parsed.liveSegmentCount
+                : (primaryAttempt.ok ? primaryAttempt.parsed.liveSegmentCount : 0);
+            emitStatus({
+                state: 'diag',
+                event: 'backup_attempt',
+                playerType: profileKey,
+                stage: failStage,
+                ok: false,
+                httpStatus: failStatus,
+                adCount: adCount,
+                liveCount: liveCount
+            });
+            if (bestPartial) {
+                const strippedPartial = stripAdsFromM3U8(bestPartial.rawText).text;
+                return {
+                    clean: false,
+                    partial: true,
+                    text: resolvePlaylistUrls(strippedPartial, bestPartial.resUrl),
+                    playerType: profileKey,
+                    qualityLabel: formatVariantLabel(bestPartial.variant),
+                    codecMismatch: bestPartial.codecMismatch,
+                    adSegmentCount: bestPartial.parsed.adSegmentCount,
+                    liveSegmentCount: bestPartial.parsed.liveSegmentCount
+                };
+            }
+            return null;
         }
-        async function getCleanBackupPlaylist(info, targetVariant) {
+        async function getCleanBackupPlaylist(info, targetVariant, primaryLiveCount) {
             if (!info || !info.channelName || info.isVod) {
                 return null;
             }
@@ -1106,7 +1217,7 @@
             if (info.activeBackup && info.activeBackup.expiresAt > now) {
                 try {
                     const cachedResult = await fetchCleanMediaFromBackup(info.activeBackup, targetVariant);
-                    if (cachedResult) {
+                    if (cachedResult && cachedResult.clean) {
                         return cachedResult;
                     }
                 } catch (_) {}
@@ -1117,32 +1228,48 @@
             }
             if (info.backupSearchPromise) {
                 const sharedBackup = await info.backupSearchPromise;
-                if (!sharedBackup || !sharedBackup.candidate) {
+                if (!sharedBackup) {
                     return null;
                 }
-                return fetchCleanMediaFromBackup(sharedBackup.candidate, targetVariant);
+                if (sharedBackup.candidate) {
+                    const res = await fetchCleanMediaFromBackup(sharedBackup.candidate, targetVariant);
+                    if (res && res.clean) {
+                        return res;
+                    }
+                }
+                return sharedBackup.initialResult && sharedBackup.initialResult.partial
+                    ? sharedBackup.initialResult
+                    : null;
             }
             const order = [];
-            if (info.lastWorkingPlayerType) {
-                order.push(info.lastWorkingPlayerType);
+            const seenKeys = Object.create(null);
+            if (info.lastWorkingProfile) {
+                const k = getProfileKey(info.lastWorkingProfile);
+                seenKeys[k] = true;
+                order.push(info.lastWorkingProfile);
             }
-            for (let i = 0; i < config.backupPlayerTypes.length; i++) {
-                const pt = config.backupPlayerTypes[i];
-                if (order.indexOf(pt) === -1) {
-                    order.push(pt);
+            for (let i = 0; i < config.backupProfiles.length; i++) {
+                const prof = config.backupProfiles[i];
+                const k = getProfileKey(prof);
+                if (!seenKeys[k]) {
+                    seenKeys[k] = true;
+                    order.push(prof);
                 }
             }
             info.backupSearchPromise = (async function() {
+                let bestPartialResult = null;
                 for (let i = 0; i < order.length; i++) {
-                    const playerType = order[i];
+                    const profile = order[i];
+                    const profileKey = getProfileKey(profile);
                     try {
-                        const token = await fetchPlaybackAccessToken(info.channelName, playerType);
+                        const backupDeviceId = generateDeviceId();
+                        const token = await fetchPlaybackAccessToken(info.channelName, profile, backupDeviceId);
                         if (!token) {
                             continue;
                         }
                         const master = await fetchBackupMaster(
                             info.channelName,
-                            playerType,
+                            profile,
                             token,
                             info.usherParams
                         );
@@ -1150,29 +1277,42 @@
                             continue;
                         }
                         const candidate = {
-                            playerType: playerType,
+                            profileKey: profileKey,
+                            profile: profile,
                             variants: master.variants,
                             expiresAt: Date.now() + config.backupTokenTtlMs
                         };
                         const testMedia = await fetchCleanMediaFromBackup(candidate, targetVariant);
-                        if (testMedia) {
+                        if (testMedia && testMedia.clean) {
                             info.activeBackup = candidate;
-                            info.lastWorkingPlayerType = playerType;
+                            info.lastWorkingProfile = profile;
                             info.nextBackupSearchAt = 0;
                             emitStatus({
                                 state: 'diag',
                                 event: 'backup_attempt',
-                                playerType: playerType,
+                                playerType: profileKey,
                                 stage: 'media',
                                 ok: true,
-                                httpStatus: 200
+                                httpStatus: 200,
+                                adCount: 0,
+                                liveCount: testMedia.liveSegmentCount
                             });
-                            logDebug('Using backup playerType:', playerType, testMedia.qualityLabel);
+                            logDebug('Using backup profile:', profileKey, testMedia.qualityLabel);
                             return { candidate: candidate, initialResult: testMedia };
                         }
+                        if (
+                            testMedia &&
+                            testMedia.partial &&
+                            (!bestPartialResult || testMedia.liveSegmentCount > bestPartialResult.liveSegmentCount)
+                        ) {
+                            bestPartialResult = testMedia;
+                        }
                     } catch (err) {
-                        logDebug('Backup playerType failed:', playerType, err && err.message);
+                        logDebug('Backup profile failed:', profileKey, err && err.message);
                     }
+                }
+                if (bestPartialResult && bestPartialResult.liveSegmentCount > (primaryLiveCount || 0)) {
+                    return { candidate: null, initialResult: bestPartialResult };
                 }
                 info.nextBackupSearchAt = Date.now() + config.backupRetryCooldownMs;
                 return null;
@@ -1182,7 +1322,7 @@
                 if (!found) {
                     return null;
                 }
-                if (found.initialResult && targetVariant) {
+                if (found.initialResult && (targetVariant || !found.candidate)) {
                     return found.initialResult;
                 }
                 return found.initialResult || fetchCleanMediaFromBackup(found.candidate, targetVariant);
@@ -1293,7 +1433,7 @@
                         variants: variants,
                         hevcDetected: hevcDetected,
                         activeBackup: null,
-                        lastWorkingPlayerType: null,
+                        lastWorkingProfile: null,
                         nextBackupSearchAt: 0,
                         backupSearchPromise: null,
                         inAdBreak: false,
@@ -1356,7 +1496,7 @@
                                 variants: [],
                                 hevcDetected: false,
                                 activeBackup: null,
-                                lastWorkingPlayerType: null,
+                                lastWorkingProfile: null,
                                 nextBackupSearchAt: 0,
                                 backupSearchPromise: null,
                                 inAdBreak: false,
@@ -1412,7 +1552,7 @@
                         info.cleanPollStreak = 0;
                     }
                     if (config.useBackupStreams && info && !info.isVod) {
-                        const backup = await getCleanBackupPlaylist(info, targetVariant);
+                        const backup = await getCleanBackupPlaylist(info, targetVariant, parsed.liveSegmentCount);
                         if (backup) {
                             emitStatus({
                                 state: 'blocking',
@@ -1759,7 +1899,9 @@
                 playerType: status.playerType || '',
                 stage: status.stage || '',
                 ok: Boolean(status.ok),
-                httpStatus: status.httpStatus || 0
+                httpStatus: status.httpStatus || 0,
+                adCount: status.adCount || 0,
+                liveCount: status.liveCount || 0
             });
             return;
         }

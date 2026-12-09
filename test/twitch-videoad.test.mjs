@@ -421,8 +421,9 @@ test('3. Worker serialization, zero closure leaks, URL.revokeObjectURL deferral,
     worker.terminate();
 });
 
-test('4. GQL header capture, privacy (no Authorization/Cookie), and Client-Integrity retry', async () => {
+test('4. GQL header capture, session isolation (no primary Device-ID/Session/Authorization/Cookie/acmb), and Client-Integrity retry', async () => {
     const gqlCalls = [];
+    const backupUsherUrls = [];
     let gqlAttempt = 0;
 
     const masterClean = [
@@ -482,6 +483,9 @@ test('4. GQL header capture, privacy (no Authorization/Cookie), and Client-Integ
             return new Response(JSON.stringify({ data: {} }), { status: 200 });
         }
         if (url.startsWith('https://usher.ttvnw.net/api/channel/hls/testchannel.m3u8')) {
+            if (!url.includes('token=x')) {
+                backupUsherUrls.push(url);
+            }
             return new Response(masterClean, { status: 200 });
         }
         if (url === 'https://video-weaver.jfk01.hls.ttvnw.net/v1/playlist/primary-720.m3u8') {
@@ -497,12 +501,14 @@ test('4. GQL header capture, privacy (no Authorization/Cookie), and Client-Integ
     const worker = new harness.win.Worker('blob:https://www.twitch.tv/w-privacy');
     const { workerGlobal } = await harness.bootWorkerInstance(worker, fetchMock);
 
-    // Simulate Twitch page sending an authenticated GQL request with Authorization + Client-Integrity
+    // Simulate Twitch page sending an authenticated GQL request with primary Device-ID, Session-Id, Authorization + Client-Integrity
     await harness.win.fetch('https://gql.twitch.tv/gql', {
         method: 'POST',
         headers: {
             'Client-ID': 'custom-client-id-123',
+            'Device-ID': 'dev-abc',
             'X-Device-Id': 'dev-abc',
+            'Client-Session-Id': 'sess-secret-999',
             'Client-Version': 'v2026.12',
             'Client-Integrity': 'integrity-secret-token',
             Authorization: 'OAuth secret-user-oauth-token',
@@ -535,25 +541,39 @@ test('4. GQL header capture, privacy (no Authorization/Cookie), and Client-Integ
     const { workerGlobal: wg2 } = await harness.bootWorkerInstance(worker2, customFetch);
 
     await wg2.fetch(
-        'https://usher.ttvnw.net/api/channel/hls/testchannel.m3u8?player_type=site&token=x&sig=y'
+        'https://usher.ttvnw.net/api/channel/hls/testchannel.m3u8?player_type=site&token=x&sig=y&acmb=SECRET_AD_CTX&device_id=dev-abc'
     );
     const mediaRes = await wg2.fetch('https://video-weaver.jfk01.hls.ttvnw.net/v1/playlist/primary-720.m3u8');
     const mediaBody = await mediaRes.text();
     assert.ok(mediaBody.includes('https://video-weaver.jfk01.hls.ttvnw.net/v1/playlist/seg50.ts'));
 
-    // Verify 2 GQL attempts: attempt 1 omitted Client-Integrity; attempt 2 retried with Client-Integrity; neither sent Authorization/Cookie
+    // Verify 2 GQL attempts: fresh random X-Device-Id, NO primary Device-ID/Session/Authorization/Cookie, and Client-Integrity only on retry
     assert.equal(gqlCalls.length, 2);
     assert.equal(gqlCalls[0].credentials, 'omit');
     assert.equal(gqlCalls[0].headers['client-id'], 'custom-client-id-123');
-    assert.equal(gqlCalls[0].headers['x-device-id'], 'dev-abc');
+    assert.ok(
+        typeof gqlCalls[0].headers['x-device-id'] === 'string' &&
+        gqlCalls[0].headers['x-device-id'].length === 32 &&
+        gqlCalls[0].headers['x-device-id'] !== 'dev-abc',
+        'Backup GQL must use a fresh 32-char X-Device-Id instead of primary session device id'
+    );
+    assert.equal(gqlCalls[0].headers['device-id'], undefined);
+    assert.equal(gqlCalls[0].headers['client-session-id'], undefined);
     assert.equal(gqlCalls[0].headers['client-version'], 'v2026.12');
     assert.equal(gqlCalls[0].headers['client-integrity'], undefined);
     assert.equal(gqlCalls[0].headers['authorization'], undefined);
     assert.equal(gqlCalls[0].headers['cookie'], undefined);
 
     assert.equal(gqlCalls[1].headers['client-integrity'], 'integrity-secret-token');
+    assert.equal(gqlCalls[1].headers['device-id'], undefined);
+    assert.equal(gqlCalls[1].headers['client-session-id'], undefined);
     assert.equal(gqlCalls[1].headers['authorization'], undefined);
     assert.equal(gqlCalls[1].headers['cookie'], undefined);
+
+    // Verify backup Usher URL stripped primary acmb and device_id
+    assert.equal(backupUsherUrls.length, 1);
+    assert.ok(!backupUsherUrls[0].includes('acmb='), 'Backup Usher URL must not leak primary acmb');
+    assert.ok(!backupUsherUrls[0].includes('device_id='), 'Backup Usher URL must not leak primary device_id');
     void origFetch;
 });
 
@@ -738,11 +758,11 @@ test('7. Tier 1 backup swap lifecycle, deduplication, cooldown, and recovery', a
                 }
             });
         }
-        if (url === 'https://backup.ttvnw.net/popout-720.m3u8') {
-            // Popout also has an ad -> should fall through to embed
+        if (url === 'https://backup.ttvnw.net/embed-720.m3u8') {
+            // Embed also has an ad -> should fall through to popout
             return new Response(adPlaylist, { status: 200 });
         }
-        if (url === 'https://backup.ttvnw.net/embed-720.m3u8') {
+        if (url === 'https://backup.ttvnw.net/popout-720.m3u8') {
             return new Response(
                 '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:77\n#EXTINF:2.0,live\nchunk77.ts\n#EXT-X-TWITCH-PREFETCH:chunk78.ts',
                 { status: 200 }
@@ -759,8 +779,8 @@ test('7. Tier 1 backup swap lifecycle, deduplication, cooldown, and recovery', a
         harness.win.fetch('https://video-weaver.ttvnw.net/primary/1080.m3u8'),
         harness.win.fetch('https://video-weaver.ttvnw.net/primary/1080.m3u8')
     ]);
-    assert.equal(gqlCallCount, 3, 'Should try site, popout, then embed once across concurrent polls');
-    assert.deepEqual(playerTypesTried, ['site', 'popout', 'embed']);
+    assert.equal(gqlCallCount, 2, 'Should try embed then popout once across concurrent polls');
+    assert.deepEqual(playerTypesTried, ['embed', 'popout']);
 
     const t1 = await r1.text();
     const t2 = await r2.text();
@@ -776,12 +796,12 @@ test('7. Tier 1 backup swap lifecycle, deduplication, cooldown, and recovery', a
     );
     assert.ok(bannerEl, 'Status banner should be created');
     assert.equal(bannerEl.style.display, 'block');
-    assert.ok(bannerEl.textContent.includes('embed'));
+    assert.ok(bannerEl.textContent.includes('popout'));
 
     // Next ad poll reuses cached activeBackup (no new GQL calls)
     const r3 = await harness.win.fetch('https://video-weaver.ttvnw.net/primary/1080.m3u8');
     assert.ok((await r3.text()).includes('https://backup.ttvnw.net/chunk77.ts'));
-    assert.equal(gqlCallCount, 3);
+    assert.equal(gqlCallCount, 2);
 
     // Primary returns to clean -> drops activeBackup, hides banner
     adActive = false;
@@ -789,11 +809,11 @@ test('7. Tier 1 backup swap lifecycle, deduplication, cooldown, and recovery', a
     assert.ok((await r4.text()).includes('https://video-edge.ttvnw.net/live20.ts'));
     assert.equal(bannerEl.style.display, 'none');
 
-    // Second ad break prioritizes lastWorkingPlayerType ('embed') first!
+    // Second ad break prioritizes lastWorkingProfile ('popout') first!
     adActive = true;
     const r5 = await harness.win.fetch('https://video-weaver.ttvnw.net/primary/1080.m3u8');
     assert.ok((await r5.text()).includes('https://backup.ttvnw.net/chunk77.ts'));
-    assert.equal(playerTypesTried[3], 'embed', 'Should try lastWorkingPlayerType first');
+    assert.equal(playerTypesTried[2], 'popout', 'Should try lastWorkingProfile first');
 });
 
 test('8. Tier 2 M3U8 ad stripping covers pre-roll, mid-roll, leading ad, fMP4 MAP, lingering tags, DATERANGE/CUE windows, VOD, and strip-only', async () => {
@@ -991,12 +1011,12 @@ test('9. Cooldown when all backups fail and fail-open resilience', async () => {
 
     await harness.win.fetch('https://usher.ttvnw.net/api/channel/hls/cooldown.m3u8?player_type=site&token=a&sig=b');
 
-    // First poll tries all 6 backupPlayerTypes and falls back to stripping
+    // First poll tries all 8 backupProfiles and falls back to stripping
     const r1 = await harness.win.fetch('https://video-weaver.ttvnw.net/cd/720.m3u8');
     const t1 = await r1.text();
     assert.ok(!t1.includes('ad.example'));
     const callsAfterFirst = gqlCalls;
-    assert.equal(callsAfterFirst, 6);
+    assert.equal(callsAfterFirst, 8);
 
     // Immediate second poll respects backupRetryCooldownMs (no GQL spam)
     const r2 = await harness.win.fetch('https://video-weaver.ttvnw.net/cd/720.m3u8');
@@ -1149,4 +1169,60 @@ test('11. Cross-thread streamInfos sync, deep prototype onmessage isolation, and
     assert.equal(harness.win.__twitchAdStripDebug.lastStatus.playerType, 'popout');
     assert.ok(!dbgJson.includes('secret-token-value'));
     assert.ok(!dbgJson.includes('secret-sig-value'));
+});
+
+test('12. Low-resolution (480p) backup variant fallback when matched 1080p backup variant has ads', async () => {
+    const primaryMaster = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A",FRAME-RATE=60',
+        'https://video-weaver.ttvnw.net/lr/primary-1080.m3u8'
+    ].join('\n');
+
+    const backupMaster = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A",FRAME-RATE=60',
+        'https://backup.ttvnw.net/lr/backup-1080.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=852x480,CODECS="avc1.4D401F",FRAME-RATE=30',
+        'https://backup.ttvnw.net/lr/backup-480.m3u8'
+    ].join('\n');
+
+    const adPlaylist = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:2.0,Amazon|1\nhttps://stitched-ad.example/ad.ts';
+    const clean480 = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:55\n#EXTINF:2.0,live\nhttps://backup.ttvnw.net/lr/clean-480-55.ts';
+
+    const fetchMock = async (input) => {
+        const url = typeof input === 'string' ? input : input.url;
+        if (url === 'https://gql.twitch.tv/gql') {
+            return new Response(
+                JSON.stringify({
+                    data: { streamPlaybackAccessToken: { value: 'v', signature: 's' } }
+                }),
+                { status: 200 }
+            );
+        }
+        if (url.startsWith('https://usher.ttvnw.net/api/channel/hls/lowres.m3u8')) {
+            if (url.includes('token=primary')) {
+                return new Response(primaryMaster, { status: 200 });
+            }
+            return new Response(backupMaster, { status: 200 });
+        }
+        if (url === 'https://video-weaver.ttvnw.net/lr/primary-1080.m3u8') {
+            return new Response(adPlaylist, { status: 200 });
+        }
+        if (url === 'https://backup.ttvnw.net/lr/backup-1080.m3u8') {
+            return new Response(adPlaylist, { status: 200 });
+        }
+        if (url === 'https://backup.ttvnw.net/lr/backup-480.m3u8') {
+            return new Response(clean480, { status: 200 });
+        }
+        return new Response('404', { status: 404 });
+    };
+
+    const harness = createWindowHarness({ fetchImpl: fetchMock });
+    await harness.win.fetch('https://usher.ttvnw.net/api/channel/hls/lowres.m3u8?player_type=site&token=primary&sig=s');
+
+    const res = await harness.win.fetch('https://video-weaver.ttvnw.net/lr/primary-1080.m3u8');
+    const text = await res.text();
+    assert.ok(text.includes('https://backup.ttvnw.net/lr/clean-480-55.ts'), 'Should fall back to clean 480p backup variant');
+    assert.equal(harness.win.__twitchAdStripDebug.lastStatus.state, 'blocking');
+    assert.equal(harness.win.__twitchAdStripDebug.lastStatus.qualityLabel, '480p');
 });
