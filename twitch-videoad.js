@@ -60,6 +60,7 @@
     function createAdStripEngine(config, initialHeaders, realFetch, onStatus, onMasterTracked, initialChannel) {
         const streamInfos = new Map();
         const streamInfosByUrl = new Map();
+        const lastLivePlaylistsByUrl = new Map();
         let channelHint = typeof initialChannel === 'string' ? initialChannel.toLowerCase() : '';
         const capturedHeaders = Object.assign(
             { 'client-id': config.defaultClientId },
@@ -71,6 +72,18 @@
             }
             const platform = profile.platform || 'web';
             return platform === 'web' ? profile.playerType : platform + ':' + profile.playerType;
+        }
+        function stripPrefetchLines(m3u8Text) {
+            const lines = String(m3u8Text || '').replace(/\r\n/g, '\n').split('\n');
+            const kept = [];
+            for (let i = 0; i < lines.length; i++) {
+                const t = lines[i].trim();
+                if (!t || t.startsWith('#EXT-X-TWITCH-PREFETCH:') || t.startsWith('#EXT-X-PRELOAD-HINT:')) {
+                    continue;
+                }
+                kept.push(t);
+            }
+            return kept.join('\n') + '\n';
         }
         function generateDeviceId() {
             const chars = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -1508,6 +1521,13 @@
                     }
                     const detection = detectAds(rawText, parsed, info ? info.hasSeenCleanLive : false);
                     if (!detection.hasAdSegments && !detection.hasAdTags) {
+                        if (!parsed.isVod && detection.hasLiveSegments) {
+                            const cleanSnap = stripPrefetchLines(rawText);
+                            setBoundedMap(lastLivePlaylistsByUrl, urlStr, cleanSnap, 64);
+                            if (response.url && response.url !== urlStr) {
+                                setBoundedMap(lastLivePlaylistsByUrl, response.url, cleanSnap, 64);
+                            }
+                        }
                         if (info) {
                             if (detection.hasLiveSegments) {
                                 info.hasSeenCleanLive = true;
@@ -1531,6 +1551,13 @@
                     }
                     if (!detection.hasAdSegments && detection.hasAdTags) {
                         const strippedTagsOnly = stripAdsFromM3U8(rawText);
+                        if (!parsed.isVod && strippedTagsOnly.keptCount > 0) {
+                            const tagsSnap = stripPrefetchLines(strippedTagsOnly.text);
+                            setBoundedMap(lastLivePlaylistsByUrl, urlStr, tagsSnap, 64);
+                            if (response.url && response.url !== urlStr) {
+                                setBoundedMap(lastLivePlaylistsByUrl, response.url, tagsSnap, 64);
+                            }
+                        }
                         if (info && info.inAdBreak) {
                             info.cleanPollStreak++;
                             if (info.cleanPollStreak >= config.cleanPollsRequired) {
@@ -1566,10 +1593,34 @@
                         }
                     }
                     const stripped = stripAdsFromM3U8(rawText);
+                    if (!parsed.isVod && stripped.keptCount > 0) {
+                        const liveSnap = stripPrefetchLines(stripped.text);
+                        setBoundedMap(lastLivePlaylistsByUrl, urlStr, liveSnap, 64);
+                        if (response.url && response.url !== urlStr) {
+                            setBoundedMap(lastLivePlaylistsByUrl, response.url, liveSnap, 64);
+                        }
+                    }
+                    if (!parsed.isVod && stripped.keptCount === 0) {
+                        const heldPlaylist =
+                            lastLivePlaylistsByUrl.get(urlStr) ||
+                            lastLivePlaylistsByUrl.get(response.url || '');
+                        if (heldPlaylist) {
+                            emitStatus({
+                                state: 'stripping',
+                                strippedCount: stripped.strippedCount,
+                                keptCount: 0,
+                                heldLastLive: true,
+                                channel: info ? info.channelName : '',
+                                isHevc: info ? info.hevcDetected : false
+                            });
+                            return buildModifiedResponse(response, urlStr, heldPlaylist);
+                        }
+                    }
                     emitStatus({
                         state: 'stripping',
                         strippedCount: stripped.strippedCount,
                         keptCount: stripped.keptCount,
+                        heldLastLive: false,
                         channel: info ? info.channelName : '',
                         isHevc: info ? info.hevcDetected : false
                     });
@@ -1911,7 +1962,8 @@
             playerType: status.playerType || '',
             qualityLabel: status.qualityLabel || '',
             strippedCount: status.strippedCount || 0,
-            keptCount: status.keptCount || 0
+            keptCount: status.keptCount || 0,
+            heldLastLive: Boolean(status.heldLastLive)
         };
         if (status.channel) {
             debugState.lastChannel = status.channel;

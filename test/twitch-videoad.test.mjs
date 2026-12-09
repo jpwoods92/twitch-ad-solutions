@@ -1226,3 +1226,107 @@ test('12. Low-resolution (480p) backup variant fallback when matched 1080p backu
     assert.equal(harness.win.__twitchAdStripDebug.lastStatus.state, 'blocking');
     assert.equal(harness.win.__twitchAdStripDebug.lastStatus.qualityLabel, '480p');
 });
+
+test('13. Holds last non-empty live playlist when mid-roll strips to 0 segments to prevent false offline screen', async () => {
+    const primaryMaster = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A",FRAME-RATE=60',
+        'https://video-weaver.ttvnw.net/hold/live.m3u8'
+    ].join('\n');
+
+    const poll1Clean = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-TARGETDURATION:2',
+        '#EXT-X-MEDIA-SEQUENCE:100',
+        '#EXTINF:2.0,live',
+        'https://live.example/100.ts',
+        '#EXTINF:2.0,live',
+        'https://live.example/101.ts',
+        '#EXT-X-TWITCH-PREFETCH:https://live.example/102.ts'
+    ].join('\n');
+
+    const poll2Mixed = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-TARGETDURATION:2',
+        '#EXT-X-MEDIA-SEQUENCE:101',
+        '#EXTINF:2.0,live',
+        'https://live.example/101.ts',
+        '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="2026-12-08T00:00:00Z",DURATION=6.0',
+        '#EXTINF:2.0,Amazon|1',
+        'https://stitched-ad.example/ad102.ts',
+        '#EXT-X-TWITCH-PREFETCH:https://stitched-ad.example/ad103.ts'
+    ].join('\n');
+
+    const poll3AllAds = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-TARGETDURATION:2',
+        '#EXT-X-MEDIA-SEQUENCE:102',
+        '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="2026-12-08T00:00:00Z",DURATION=6.0',
+        '#EXTINF:2.0,Amazon|1',
+        'https://stitched-ad.example/ad102.ts',
+        '#EXTINF:2.0,Amazon|2',
+        'https://stitched-ad.example/ad103.ts',
+        '#EXT-X-TWITCH-PREFETCH:https://stitched-ad.example/ad104.ts'
+    ].join('\n');
+
+    const poll4Recovered = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-TARGETDURATION:2',
+        '#EXT-X-MEDIA-SEQUENCE:104',
+        '#EXTINF:2.0,live',
+        'https://live.example/104.ts',
+        '#EXTINF:2.0,live',
+        'https://live.example/105.ts',
+        '#EXT-X-TWITCH-PREFETCH:https://live.example/106.ts'
+    ].join('\n');
+
+    const mediaSequence = [poll1Clean, poll2Mixed, poll3AllAds, poll4Recovered];
+    let pollIdx = 0;
+
+    const harness = createWindowHarness({
+        args: ['strip-only'],
+        useSubstitutedArgs: true,
+        fetchImpl: async (input) => {
+            const url = typeof input === 'string' ? input : input.url;
+            if (url.startsWith('https://usher.ttvnw.net/api/channel/hls/holdtest.m3u8')) {
+                return new Response(primaryMaster, { status: 200 });
+            }
+            if (url === 'https://video-weaver.ttvnw.net/hold/live.m3u8') {
+                return new Response(mediaSequence[pollIdx++], { status: 200 });
+            }
+            return new Response('404', { status: 404 });
+        }
+    });
+
+    await harness.win.fetch('https://usher.ttvnw.net/api/channel/hls/holdtest.m3u8?player_type=site&token=a&sig=b');
+
+    // Poll 1: clean live playlist
+    const p1 = await (await harness.win.fetch('https://video-weaver.ttvnw.net/hold/live.m3u8')).text();
+    assert.ok(p1.includes('100.ts'));
+    assert.ok(p1.includes('101.ts'));
+
+    // Poll 2: mixed mid-roll keeps live 101.ts with MEDIA-SEQUENCE:101
+    const p2 = await (await harness.win.fetch('https://video-weaver.ttvnw.net/hold/live.m3u8')).text();
+    assert.ok(p2.includes('#EXT-X-MEDIA-SEQUENCE:101'));
+    assert.ok(p2.includes('101.ts'));
+    assert.ok(!p2.includes('ad102.ts'));
+
+    // Poll 3: 100% ad mid-roll (keptCount === 0) holds Poll 2's non-empty live playlist
+    const p3 = await (await harness.win.fetch('https://video-weaver.ttvnw.net/hold/live.m3u8')).text();
+    assert.ok(p3.includes('#EXT-X-MEDIA-SEQUENCE:101'));
+    assert.ok(p3.includes('101.ts'), 'Must hold last non-empty live segment so player does not go offline');
+    assert.ok(!p3.includes('ad102.ts'));
+    assert.ok(!p3.includes('#EXT-X-TWITCH-PREFETCH'));
+    assert.ok(!p3.includes('#EXT-X-ENDLIST'));
+    assert.equal(harness.win.__twitchAdStripDebug.lastStatus.heldLastLive, true);
+
+    // Poll 4: live resumes cleanly and transitions back to clean
+    const p4 = await (await harness.win.fetch('https://video-weaver.ttvnw.net/hold/live.m3u8')).text();
+    assert.ok(p4.includes('104.ts'));
+    assert.ok(p4.includes('105.ts'));
+    assert.equal(harness.win.__twitchAdStripDebug.lastStatus.state, 'clean');
+});
