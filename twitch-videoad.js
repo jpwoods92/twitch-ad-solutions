@@ -2,6 +2,7 @@
 (function() {
     'use strict';
     const GUARD_KEY = Symbol.for('twitch.videoad.strip.v1');
+    const SCRIPT_VERSION = '1.6.0';
     if (window[GUARD_KEY]) {
         return;
     }
@@ -33,6 +34,8 @@
         backupTokenTtlMs: 12 * 60 * 1000,
         backupRequestTimeoutMs: 2500,
         backupRetryCooldownMs: 6000,
+        maxBackupSearchMs: 4500,
+        maxActiveBackupMisses: 1,
         cleanPollsRequired: 2,
         syncPlayerOnSwap: true,
         reloadCooldownMs: 4000,
@@ -44,7 +47,7 @@
         maxCachedVariantUrls: 256,
         debug: false
     };
-    const rawArgs = ['{{1}}', '{{2}}', '{{3}}'];
+    const rawArgs = ['{{1}}', '{{2}}', '{{3}}', '{{4}}'];
     for (let i = 0; i < rawArgs.length; i++) {
         const arg = String(rawArgs[i] || '').trim().toLowerCase();
         if (!arg || arg.startsWith('{{')) {
@@ -92,6 +95,27 @@
         function generateDeviceId() {
             const chars = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
             let out = '';
+            if (
+                typeof crypto === 'object' &&
+                crypto &&
+                typeof crypto.getRandomValues === 'function' &&
+                typeof Uint8Array === 'function'
+            ) {
+                try {
+                    const buf = new Uint8Array(64);
+                    while (out.length < 32) {
+                        crypto.getRandomValues(buf);
+                        for (let i = 0; i < buf.length && out.length < 32; i++) {
+                            if (buf[i] < 248) {
+                                out += chars.charAt(buf[i] % 62);
+                            }
+                        }
+                    }
+                    return out;
+                } catch (_) {
+                    out = '';
+                }
+            }
             for (let i = 0; i < 32; i++) {
                 out += chars.charAt(Math.floor(Math.random() * chars.length));
             }
@@ -142,10 +166,7 @@
             }
             const allowed = [
                 'client-id',
-                'device-id',
-                'x-device-id',
                 'client-version',
-                'client-session-id',
                 'client-integrity'
             ];
             for (let i = 0; i < allowed.length; i++) {
@@ -180,6 +201,7 @@
                 variants: variants,
                 hevcDetected: Boolean(masterPayload.hevcDetected),
                 activeBackup: existing ? existing.activeBackup : null,
+                activeBackupMisses: existing ? (existing.activeBackupMisses || 0) : 0,
                 lastWorkingProfile: existing ? existing.lastWorkingProfile : null,
                 nextBackupSearchAt: existing ? existing.nextBackupSearchAt : 0,
                 backupSearchPromise: null,
@@ -1166,7 +1188,6 @@
                     qualityLabel: formatVariantLabel(primaryAttempt.variant),
                     backupCodec: primaryAttempt.variant.codecFamily || '',
                     codecMismatch: primaryAttempt.codecMismatch,
-                    sourceId: backupEntry.sourceId || '',
                     adSegmentCount: 0,
                     liveSegmentCount: primaryAttempt.parsed.liveSegmentCount
                 };
@@ -1196,7 +1217,6 @@
                             qualityLabel: formatVariantLabel(lowAttempt.variant),
                             backupCodec: lowAttempt.variant.codecFamily || '',
                             codecMismatch: lowAttempt.codecMismatch,
-                            sourceId: backupEntry.sourceId || '',
                             adSegmentCount: 0,
                             liveSegmentCount: lowAttempt.parsed.liveSegmentCount
                         };
@@ -1240,10 +1260,12 @@
                     qualityLabel: formatVariantLabel(bestPartial.variant),
                     backupCodec: bestPartial.variant.codecFamily || '',
                     codecMismatch: bestPartial.codecMismatch,
-                    sourceId: '',
                     adSegmentCount: bestPartial.parsed.adSegmentCount,
                     liveSegmentCount: bestPartial.parsed.liveSegmentCount
                 };
+            }
+            if (!primaryAttempt.ok && (primaryAttempt.httpStatus >= 500 || primaryAttempt.httpStatus === 429)) {
+                return { clean: false, partial: false, transientFailure: true };
             }
             return null;
         }
@@ -1256,10 +1278,23 @@
                 try {
                     const cachedResult = await fetchCleanMediaFromBackup(info.activeBackup, targetVariant);
                     if (cachedResult && (cachedResult.clean || (cachedResult.partial && cachedResult.liveSegmentCount >= 6))) {
+                        info.activeBackupMisses = 0;
                         return cachedResult;
                     }
-                } catch (_) {}
+                    if (cachedResult && cachedResult.transientFailure) {
+                        if ((info.activeBackupMisses || 0) < config.maxActiveBackupMisses) {
+                            info.activeBackupMisses = (info.activeBackupMisses || 0) + 1;
+                            return null;
+                        }
+                    }
+                } catch (_) {
+                    if ((info.activeBackupMisses || 0) < config.maxActiveBackupMisses) {
+                        info.activeBackupMisses = (info.activeBackupMisses || 0) + 1;
+                        return null;
+                    }
+                }
                 info.activeBackup = null;
+                info.activeBackupMisses = 0;
             }
             if (now < info.nextBackupSearchAt) {
                 return null;
@@ -1297,7 +1332,11 @@
             const targetCodecFamily = targetVariant ? targetVariant.codecFamily : '';
             info.backupSearchPromise = (async function() {
                 let bestPartialResult = null;
+                const searchStartedAt = Date.now();
                 for (let i = 0; i < order.length; i++) {
+                    if (i > 0 && Date.now() - searchStartedAt >= config.maxBackupSearchMs) {
+                        break;
+                    }
                     const profile = order[i];
                     const profileKey = getProfileKey(profile);
                     try {
@@ -1325,6 +1364,7 @@
                         const testMedia = await fetchCleanMediaFromBackup(candidate, targetVariant);
                         if (testMedia && testMedia.clean) {
                             info.activeBackup = candidate;
+                            info.activeBackupMisses = 0;
                             info.lastWorkingProfile = profile;
                             info.nextBackupSearchAt = 0;
                             emitStatus({
@@ -1365,7 +1405,11 @@
                 if (found.initialResult && (targetVariant || !found.candidate)) {
                     return found.initialResult;
                 }
-                return found.initialResult || fetchCleanMediaFromBackup(found.candidate, targetVariant);
+                if (found.initialResult) {
+                    return found.initialResult;
+                }
+                const fallbackRes = await fetchCleanMediaFromBackup(found.candidate, targetVariant);
+                return fallbackRes && (fallbackRes.clean || fallbackRes.partial) ? fallbackRes : null;
             } finally {
                 info.backupSearchPromise = null;
             }
@@ -1452,6 +1496,64 @@
                 return false;
             }
         }
+        async function handleCleanPoll(info, targetVariant, response, urlStr, rawText, fallbackResponse) {
+            if (info && info.inAdBreak) {
+                info.cleanPollStreak++;
+                if (info.cleanPollStreak < config.cleanPollsRequired) {
+                    if (
+                        config.useBackupStreams &&
+                        !info.isVod &&
+                        info.wasUsingBackup &&
+                        info.activeBackup &&
+                        info.activeBackup.expiresAt > Date.now()
+                    ) {
+                        try {
+                            const heldBackup = await fetchCleanMediaFromBackup(info.activeBackup, targetVariant);
+                            if (heldBackup && (heldBackup.clean || (heldBackup.partial && heldBackup.liveSegmentCount >= 6))) {
+                                info.activeBackupMisses = 0;
+                                const rawPrimarySeqMatch = rawText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
+                                const rawPrimarySeq = rawPrimarySeqMatch ? parseInt(rawPrimarySeqMatch[1], 10) : -1;
+                                const rawBackupSeqMatch = heldBackup.text.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
+                                const rawBackupSeq = rawBackupSeqMatch ? parseInt(rawBackupSeqMatch[1], 10) : -1;
+                                emitStatus({
+                                    state: 'blocking',
+                                    enteredBackup: false,
+                                    playerType: heldBackup.playerType,
+                                    qualityLabel: heldBackup.qualityLabel,
+                                    primaryCodec: targetVariant ? targetVariant.codecFamily : '',
+                                    backupCodec: heldBackup.backupCodec || '',
+                                    codecMismatch: heldBackup.codecMismatch,
+                                    primarySeq: rawPrimarySeq,
+                                    backupSeq: rawBackupSeq,
+                                    channel: info.channelName,
+                                    isHevc: info.hevcDetected
+                                });
+                                return buildModifiedResponse(response, urlStr, heldBackup.text);
+                            }
+                        } catch (_) {}
+                    } else {
+                        return fallbackResponse;
+                    }
+                }
+                const hadBackup = info.wasUsingBackup;
+                info.inAdBreak = false;
+                info.wasUsingBackup = false;
+                info.activeBackup = null;
+                info.activeBackupMisses = 0;
+                info.cleanPollStreak = 0;
+                const pSeqMatch = rawText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
+                const pSeq = pSeqMatch ? parseInt(pSeqMatch[1], 10) : -1;
+                emitStatus({
+                    state: 'clean',
+                    recoveredFromAd: true,
+                    hadBackup: hadBackup,
+                    primarySeq: pSeq,
+                    channel: info.channelName,
+                    isHevc: info.hevcDetected
+                });
+            }
+            return fallbackResponse;
+        }
         async function handleFetch(input, init) {
             const urlStr = extractRequestUrl(input);
             const usherMeta = parseUsherUrl(urlStr);
@@ -1466,6 +1568,7 @@
                     const hevcDetected = variants.some(function(v) {
                         return v.codecFamily === 'hevc';
                     });
+                    const existing = streamInfos.get(usherMeta.channelName);
                     const info = {
                         channelName: usherMeta.channelName,
                         isVod: usherMeta.isVod,
@@ -1473,7 +1576,8 @@
                         variants: variants,
                         hevcDetected: hevcDetected,
                         activeBackup: null,
-                        lastWorkingProfile: null,
+                        activeBackupMisses: 0,
+                        lastWorkingProfile: existing ? existing.lastWorkingProfile : null,
                         nextBackupSearchAt: 0,
                         backupSearchPromise: null,
                         inAdBreak: false,
@@ -1537,6 +1641,7 @@
                                 variants: [],
                                 hevcDetected: false,
                                 activeBackup: null,
+                                activeBackupMisses: 0,
                                 lastWorkingProfile: null,
                                 nextBackupSearchAt: 0,
                                 backupSearchPromise: null,
@@ -1557,32 +1662,10 @@
                                 setBoundedMap(lastLivePlaylistsByUrl, response.url, cleanSnap, 64);
                             }
                         }
-                        if (info) {
-                            if (detection.hasLiveSegments) {
-                                info.hasSeenCleanLive = true;
-                            }
-                            if (info.inAdBreak) {
-                                info.cleanPollStreak++;
-                                if (info.cleanPollStreak >= config.cleanPollsRequired) {
-                                    const hadBackup = info.wasUsingBackup;
-                                    info.inAdBreak = false;
-                                    info.wasUsingBackup = false;
-                                    info.activeBackup = null;
-                                    info.cleanPollStreak = 0;
-                                    const pSeqMatch = rawText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
-                                    const pSeq = pSeqMatch ? parseInt(pSeqMatch[1], 10) : -1;
-                                    emitStatus({
-                                        state: 'clean',
-                                        recoveredFromAd: true,
-                                        hadBackup: hadBackup,
-                                        primarySeq: pSeq,
-                                        channel: info.channelName,
-                                        isHevc: info.hevcDetected
-                                    });
-                                }
-                            }
+                        if (info && detection.hasLiveSegments) {
+                            info.hasSeenCleanLive = true;
                         }
-                        return response;
+                        return handleCleanPoll(info, targetVariant, response, urlStr, rawText, response);
                     }
                     if (!detection.hasAdSegments && detection.hasAdTags) {
                         const strippedTagsOnly = stripAdsFromM3U8(rawText);
@@ -1593,27 +1676,14 @@
                                 setBoundedMap(lastLivePlaylistsByUrl, response.url, tagsSnap, 64);
                             }
                         }
-                        if (info && info.inAdBreak) {
-                            info.cleanPollStreak++;
-                            if (info.cleanPollStreak >= config.cleanPollsRequired) {
-                                const hadBackup = info.wasUsingBackup;
-                                info.inAdBreak = false;
-                                info.wasUsingBackup = false;
-                                info.activeBackup = null;
-                                info.cleanPollStreak = 0;
-                                const pSeqMatch = rawText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
-                                const pSeq = pSeqMatch ? parseInt(pSeqMatch[1], 10) : -1;
-                                emitStatus({
-                                    state: 'clean',
-                                    recoveredFromAd: true,
-                                    hadBackup: hadBackup,
-                                    primarySeq: pSeq,
-                                    channel: info.channelName,
-                                    isHevc: info.hevcDetected
-                                });
-                            }
-                        }
-                        return buildModifiedResponse(response, urlStr, strippedTagsOnly.text);
+                        return handleCleanPoll(
+                            info,
+                            targetVariant,
+                            response,
+                            urlStr,
+                            rawText,
+                            buildModifiedResponse(response, urlStr, strippedTagsOnly.text)
+                        );
                     }
                     if (info) {
                         info.inAdBreak = true;
@@ -1707,7 +1777,13 @@
                 [msgTag]: true,
                 type: 'STATUS'
             }));
-        }, null, initialChannel);
+        }, function(masterPayload) {
+            nativePostMessage({
+                [msgTag]: true,
+                type: 'MASTER_TRACKED',
+                master: masterPayload
+            });
+        }, initialChannel);
         self.fetch = function(input, init) {
             return engine.handleFetch(input, init);
         };
@@ -1808,6 +1884,8 @@
     let bannerElement = null;
     let lastStallRecoveryAt = 0;
     let lastPlayerSyncAt = 0;
+    let stallWatchdogOuterTimer = null;
+    let stallWatchdogInnerTimer = null;
     const RESERVED_TWITCH_PATHS = {
         directory: true,
         videos: true,
@@ -1848,6 +1926,7 @@
         return '';
     }
     const debugState = {
+        version: SCRIPT_VERSION,
         hookedWorkers: 0,
         skippedWorkers: 0,
         lastWorkerError: null,
@@ -1877,11 +1956,65 @@
     if (lastLocationChannel) {
         debugState.lastChannel = lastLocationChannel;
     }
+    function getPrimaryVideoElement() {
+        if (typeof document.querySelectorAll !== 'function') {
+            return document.querySelector('video');
+        }
+        const videos = document.querySelectorAll('video');
+        if (!videos || videos.length === 0) {
+            return null;
+        }
+        if (videos.length === 1) {
+            return videos[0];
+        }
+        let hasVisibleArea = false;
+        const measured = [];
+        for (let i = 0; i < videos.length; i++) {
+            const v = videos[i];
+            if (!v) {
+                continue;
+            }
+            let area = 0;
+            try {
+                if (typeof v.getBoundingClientRect === 'function') {
+                    const rect = v.getBoundingClientRect();
+                    if (rect && rect.width > 0 && rect.height > 0) {
+                        area = rect.width * rect.height;
+                    }
+                }
+            } catch (_) {}
+            if (area <= 0) {
+                area = (v.videoWidth || 0) * (v.videoHeight || 0);
+            }
+            if (area > 0) {
+                hasVisibleArea = true;
+            }
+            measured.push({ video: v, area: area });
+        }
+        let best = null;
+        let bestScore = -1;
+        for (let i = 0; i < measured.length; i++) {
+            const item = measured[i];
+            const v = item.video;
+            if (hasVisibleArea && item.area <= 0) {
+                continue;
+            }
+            const score =
+                item.area +
+                (!v.ended ? 1000000000000 : 0) +
+                (!v.paused ? 1000000000000 : 0);
+            if (score > bestScore) {
+                bestScore = score;
+                best = v;
+            }
+        }
+        return best || videos[0];
+    }
     function getBannerElement() {
         if (!CONFIG.showStatusBanner) {
             return null;
         }
-        const video = document.querySelector('video');
+        const video = getPrimaryVideoElement();
         const container =
             document.querySelector('.video-player__container') ||
             document.querySelector('[data-a-target="video-player"]') ||
@@ -1965,63 +2098,113 @@
         }
         return null;
     }
+    function getReactFiberFromElement(el) {
+        if (!el || typeof el !== 'object') {
+            return null;
+        }
+        const keys = Object.keys(el);
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            if (
+                k.startsWith('__reactFiber$') ||
+                k.startsWith('__reactContainer$') ||
+                k.startsWith('__reactInternalInstance$')
+            ) {
+                const fiber = el[k];
+                if (fiber && typeof fiber === 'object') {
+                    return fiber;
+                }
+            }
+        }
+        return null;
+    }
+    function extractPlayerApiFromFiber(node) {
+        if (!node || typeof node !== 'object') {
+            return null;
+        }
+        const candidates = [
+            node.memoizedProps && node.memoizedProps.mediaPlayerInstance,
+            node.pendingProps && node.pendingProps.mediaPlayerInstance,
+            node.stateNode && node.stateNode.props && node.stateNode.props.mediaPlayerInstance,
+            node.stateNode && node.stateNode.mediaPlayerInstance
+        ];
+        for (let c = 0; c < candidates.length; c++) {
+            const api = resolvePlayerApi(candidates[c]);
+            if (api) {
+                return api;
+            }
+        }
+        return null;
+    }
+    function bfsReactFiber(startFiber, visited, maxSteps) {
+        if (!startFiber || typeof startFiber !== 'object') {
+            return null;
+        }
+        const queue = [startFiber];
+        let head = 0;
+        let steps = 0;
+        while (head < queue.length && steps < maxSteps) {
+            const node = queue[head++];
+            if (!node || typeof node !== 'object' || visited.has(node)) {
+                continue;
+            }
+            visited.add(node);
+            steps++;
+            const api = extractPlayerApiFromFiber(node);
+            if (api) {
+                return api;
+            }
+            if (node.child) {
+                queue.push(node.child);
+            }
+            if (node.sibling) {
+                queue.push(node.sibling);
+            }
+            if (node.stateNode && node.stateNode.current && node.stateNode.current !== node) {
+                queue.push(node.stateNode.current);
+            }
+        }
+        return null;
+    }
     function findTwitchPlayerInstance() {
         try {
-            const rootEl =
-                document.querySelector('#root') ||
-                document.querySelector('.video-player__container') ||
-                document.querySelector('[data-a-target="video-player"]') ||
-                document.body;
-            if (!rootEl) {
-                return null;
-            }
-            const keys = Object.keys(rootEl);
-            let startFiber = null;
-            for (let i = 0; i < keys.length; i++) {
-                const k = keys[i];
-                if (
-                    k.startsWith('__reactFiber$') ||
-                    k.startsWith('__reactContainer$') ||
-                    k.startsWith('__reactInternalInstance$')
-                ) {
-                    startFiber = rootEl[k];
-                    break;
+            const visited = new Set();
+            const rawSeeds = [
+                getPrimaryVideoElement(),
+                document.querySelector('.video-player__container'),
+                document.querySelector('[data-a-target="video-player"]')
+            ];
+            const seeds = [];
+            for (let i = 0; i < rawSeeds.length; i++) {
+                const el = rawSeeds[i];
+                if (el && seeds.indexOf(el) === -1) {
+                    seeds.push(el);
                 }
             }
-            if (!startFiber || typeof startFiber !== 'object') {
-                return null;
-            }
-            const queue = [startFiber];
-            const visited = new Set();
-            let steps = 0;
-            while (queue.length > 0 && steps < 2500) {
-                const node = queue.shift();
-                if (!node || typeof node !== 'object' || visited.has(node)) {
+            for (let i = 0; i < seeds.length; i++) {
+                const seedFiber = getReactFiberFromElement(seeds[i]);
+                if (!seedFiber) {
                     continue;
                 }
-                visited.add(node);
-                steps++;
-                const candidates = [
-                    node.memoizedProps && node.memoizedProps.mediaPlayerInstance,
-                    node.pendingProps && node.pendingProps.mediaPlayerInstance,
-                    node.stateNode && node.stateNode.props && node.stateNode.props.mediaPlayerInstance,
-                    node.stateNode && node.stateNode.mediaPlayerInstance
-                ];
-                for (let c = 0; c < candidates.length; c++) {
-                    const api = resolvePlayerApi(candidates[c]);
+                let ancestor = seedFiber;
+                let hops = 0;
+                while (ancestor && typeof ancestor === 'object' && hops < 150) {
+                    const api = extractPlayerApiFromFiber(ancestor);
                     if (api) {
                         return api;
                     }
+                    ancestor = ancestor.return;
+                    hops++;
                 }
-                if (node.child) {
-                    queue.push(node.child);
+                const subtreeApi = bfsReactFiber(seedFiber, visited, 1500);
+                if (subtreeApi) {
+                    return subtreeApi;
                 }
-                if (node.sibling) {
-                    queue.push(node.sibling);
-                }
-                if (node.stateNode && node.stateNode.current && node.stateNode.current !== node) {
-                    queue.push(node.stateNode.current);
-                }
+            }
+            const rootEl = document.querySelector('#root') || document.body;
+            const rootFiber = getReactFiberFromElement(rootEl);
+            if (rootFiber) {
+                return bfsReactFiber(rootFiber, visited, 4000);
             }
         } catch (_) {}
         return null;
@@ -2039,7 +2222,7 @@
                 return;
             }
             const player = findTwitchPlayerInstance();
-            const video = document.querySelector('video');
+            const video = getPrimaryVideoElement();
             const isManuallyPaused = player && typeof player.isPaused === 'function'
                 ? player.isPaused()
                 : Boolean(video && video.paused);
@@ -2180,21 +2363,43 @@
             });
         } catch (_) {}
     }
+    function readTotalVideoFrames(video) {
+        try {
+            if (video && typeof video.getVideoPlaybackQuality === 'function') {
+                const quality = video.getVideoPlaybackQuality();
+                if (quality && typeof quality.totalVideoFrames === 'number' && Number.isFinite(quality.totalVideoFrames)) {
+                    return quality.totalVideoFrames;
+                }
+            }
+        } catch (_) {}
+        return null;
+    }
     function scheduleStallRecovery(status) {
-        if (!CONFIG.recoverStalledVideo || !status || !status.recoveredFromAd) {
+        if (!CONFIG.recoverStalledVideo || !status || (!status.recoveredFromAd && !status.enteredBackup)) {
             return;
         }
         if (status.isHevc && CONFIG.skipReloadOnHevc) {
             return;
         }
-        setTimeout(function() {
+        if (stallWatchdogOuterTimer) {
+            clearTimeout(stallWatchdogOuterTimer);
+            stallWatchdogOuterTimer = null;
+        }
+        if (stallWatchdogInnerTimer) {
+            clearTimeout(stallWatchdogInnerTimer);
+            stallWatchdogInnerTimer = null;
+        }
+        stallWatchdogOuterTimer = setTimeout(function() {
+            stallWatchdogOuterTimer = null;
             try {
-                const video = document.querySelector('video');
+                const video = getPrimaryVideoElement();
                 if (!video || video.paused || video.ended) {
                     return;
                 }
                 const t1 = video.currentTime;
-                setTimeout(function() {
+                const f1 = readTotalVideoFrames(video);
+                stallWatchdogInnerTimer = setTimeout(function() {
+                    stallWatchdogInnerTimer = null;
                     try {
                         if (!video || video.paused || video.ended) {
                             return;
@@ -2203,7 +2408,11 @@
                         if (now - lastStallRecoveryAt < 15000) {
                             return;
                         }
-                        if (Math.abs(video.currentTime - t1) < 0.05) {
+                        const timeStalled = Math.abs(video.currentTime - t1) < 0.05;
+                        const isHidden = Boolean(typeof document !== 'undefined' && document.hidden);
+                        const f2 = readTotalVideoFrames(video);
+                        const framesStalled = !isHidden && video.videoWidth > 0 && f1 !== null && f2 !== null && f2 <= f1;
+                        if (timeStalled || framesStalled) {
                             lastStallRecoveryAt = now;
                             if (video.buffered && video.buffered.length > 0) {
                                 const end = video.buffered.end(video.buffered.length - 1);
@@ -2255,13 +2464,19 @@
         updateStatusBanner(status);
         if (status.state === 'blocking' && status.enteredBackup) {
             resyncTwitchPlayer('enter_backup', false);
+            scheduleStallRecovery(status);
         } else if (status.state === 'clean' && status.recoveredFromAd) {
-            resyncTwitchPlayer('exit_backup', false);
+            if (status.hadBackup) {
+                resyncTwitchPlayer('exit_backup', false);
+            }
             scheduleStallRecovery(status);
         }
     }
-    function broadcastToActiveWorkers(message) {
+    function broadcastToActiveWorkers(message, excludeWorker) {
         activeWorkers.forEach(function(worker) {
+            if (worker === excludeWorker) {
+                return;
+            }
             const post = nativeWorkerPostMessageMap.get(worker);
             if (post) {
                 try {
@@ -2270,11 +2485,14 @@
             }
         });
     }
-    function handleMasterTracked(masterPayload) {
+    function handleMasterTracked(masterPayload, sourceWorker) {
         if (!masterPayload) {
             return;
         }
         latestMasterInfo = masterPayload;
+        if (sourceWorker) {
+            mainEngine.updateStreamInfo(masterPayload);
+        }
         if (!masterPayload.isVod && masterPayload.channelName) {
             debugState.lastChannel = masterPayload.channelName;
         }
@@ -2287,7 +2505,7 @@
             [MSG_TAG]: true,
             type: 'UPDATE_STREAM_INFO',
             master: masterPayload
-        });
+        }, sourceWorker);
     }
     const mainEngine = createAdStripEngine(
         CONFIG,
@@ -2329,10 +2547,7 @@
         const collected = Object.create(null);
         const allowed = {
             'client-id': true,
-            'device-id': true,
-            'x-device-id': true,
             'client-version': true,
-            'client-session-id': true,
             'client-integrity': true
         };
         function absorb(headersObj) {
@@ -2488,7 +2703,7 @@
                                 createAdStripEngine.toString() +
                                 ');\n';
                             let workerBody = '';
-                            if (origSource !== null) {
+                            if (origSource !== null && !isModule) {
                                 workerBody = bootstrapPrefix + 'setTimeout(__notifyReady,0);\n' + origSource + '\n';
                             } else {
                                 const loaderTail = isModule
@@ -2586,6 +2801,8 @@
                         } catch (_) {}
                     } else if (data.type === 'STATUS') {
                         handleEngineStatus(data);
+                    } else if (data.type === 'MASTER_TRACKED') {
+                        handleMasterTracked(data.master, workerInstance);
                     }
                 });
                 workerInstance.addEventListener = function(type, listener, listenerOptions) {

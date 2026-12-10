@@ -9,6 +9,7 @@ twitch.tv##+js(twitch-videoad)
 ! twitch.tv##+js(twitch-videoad, debug)
 ! twitch.tv##+js(twitch-videoad, nobanner)
 ! twitch.tv##+js(twitch-videoad, strip-only)
+! twitch.tv##+js(twitch-videoad, nosync)
 
 ! Companion cosmetic & third-party display ad rules for Twitch
 ||amazon-adsystem.com^$domain=twitch.tv
