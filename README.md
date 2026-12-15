@@ -12,7 +12,7 @@ A self-contained uBlock Origin (`userResourcesLocation`) scriptlet ([`twitch-vid
 Twitch stitches ads directly into the stream's HLS (`.m3u8`) media playlists inside a Web Worker (`amazon-ivs-wasmworker`), so network-blocking `.m3u8` URLs breaks the stream itself. `twitch-videoad.js` wraps `window.Worker` and `window.fetch` at `document_start` to intercept playlists in both the worker and main thread:
 
 1. **Tier 1 — Anonymous Backup Stream Swap (Primary for Live Streams):**
-   - When an ad break is detected on the main stream, the script requests an isolated, unauthenticated `PlaybackAccessToken_Template` from `gql.twitch.tv/gql` cycling through `backupProfiles` (`embed`, `popout`, `autoplay`, `picture-in-picture`, `android:site`, `ios:site`, `mobile_web:site`, `thunderdome`) with a fresh random 32-character `X-Device-Id`, `credentials: 'omit'`, and stripped `acmb`/session query parameters.
+   - When an ad break is detected on the main stream, the script requests an isolated, unauthenticated `PlaybackAccessToken_Template` from `gql.twitch.tv/gql` cycling through `backupProfiles` (`embed`, `popout`, `frontpage`, `autoplay`, `picture-in-picture`, `android:site`, `ios:site`, `mobile_web:site`, `thunderdome`) with a fresh random 32-character `X-Device-Id`, `credentials: 'omit'`, and stripped `acmb`/session query parameters.
    - It fetches the clean backup master playlist from `usher.ttvnw.net` (`fast_bread=false`, codec-locked to match the primary stream), selects the closest matching resolution/FPS/codec variant (with a 480p fallback if the matched backup variant still carries ads), resolves all relative segment URLs, and strips prefetch tags so segments are finalized.
    - Once the primary stream stays clean for `cleanPollsRequired` consecutive polls, it aligns the switch back with the primary playlist flip, runs a soft React `mediaPlayerInstance` A/V resync on backup entry/exit, and monitors for playback or video-only frame stalls on visible tabs.
 
@@ -80,7 +80,7 @@ To inspect what the scriptlet is doing in the Twitch tab console (to verify the 
 console.log(JSON.stringify(window.__twitchAdStripDebug, null, 2));
 ```
 
-`window.__twitchAdStripDebug` exposes non-secret metadata only (`version`, worker counters, channel/status state, `playerSyncCount`, `lastSyncAction`, and the last 30 events)—no tokens, signatures, cookies, or integrity headers are recorded.
+`window.__twitchAdStripDebug` exposes non-secret metadata only (`version`, worker counters, channel/status state, `playerSyncCount`, `lastSyncAction`, `lastBackupAttempts`, and the last 30 events)—no tokens, signatures, cookies, or integrity headers are recorded.
 
 ## Realistic Expectations & Caveats
 

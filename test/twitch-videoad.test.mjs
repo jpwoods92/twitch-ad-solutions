@@ -1032,8 +1032,21 @@ test('8. Tier 2 M3U8 ad stripping covers pre-roll, mid-roll, leading ad, fMP4 MA
     assert.equal(gqlCalled, false);
 });
 
-test('9. Cooldown when all backups fail and fail-open resilience', async () => {
+test('9. Cooldown when all backups fail, pre-roll empty-playlist pacing, and fail-open resilience', async () => {
     let gqlCalls = 0;
+    const nowRef = { value: 1000000 };
+    const fastDelaySetTimeout = (fn, ms) => {
+        const t = setTimeout(() => {
+            if (ms) {
+                nowRef.value += ms;
+            }
+            fn();
+        }, 0);
+        if (t && typeof t.unref === 'function') {
+            t.unref();
+        }
+        return t;
+    };
     const primaryMaster = [
         '#EXTM3U',
         '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1280x720,CODECS="avc1.64002A",FRAME-RATE=60',
@@ -1042,6 +1055,8 @@ test('9. Cooldown when all backups fail and fail-open resilience', async () => {
     const adMedia = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,Amazon|1\nhttps://ad.example/1.ts';
 
     const harness = createWindowHarness({
+        nowRef,
+        setTimeoutImpl: fastDelaySetTimeout,
         fetchImpl: async (input) => {
             const url = typeof input === 'string' ? input : input.url;
             if (url === 'https://gql.twitch.tv/gql') {
@@ -1060,17 +1075,19 @@ test('9. Cooldown when all backups fail and fail-open resilience', async () => {
 
     await harness.win.fetch('https://usher.ttvnw.net/api/channel/hls/cooldown.m3u8?player_type=site&token=a&sig=b');
 
-    // First poll tries all 8 backupProfiles and falls back to stripping
+    // First poll tries all 9 backupProfiles and falls back to stripping
     const r1 = await harness.win.fetch('https://video-weaver.ttvnw.net/cd/720.m3u8');
     const t1 = await r1.text();
     assert.ok(!t1.includes('ad.example'));
     const callsAfterFirst = gqlCalls;
-    assert.equal(callsAfterFirst, 8);
+    assert.equal(callsAfterFirst, 9);
 
-    // Immediate second poll respects backupRetryCooldownMs (no GQL spam)
+    // Immediate second poll paces empty 0-segment pre-roll response and respects cooldown (no GQL spam)
+    const beforeSecond = nowRef.value;
     const r2 = await harness.win.fetch('https://video-weaver.ttvnw.net/cd/720.m3u8');
     const t2 = await r2.text();
     assert.ok(!t2.includes('ad.example'));
+    assert.ok(nowRef.value - beforeSecond >= 1800, 'Second consecutive 0-segment response must be paced');
     assert.equal(gqlCalls, callsAfterFirst, 'Cooldown must prevent immediate GQL retry spam');
 
     // Non-200 or throwing clone must fail open
@@ -1593,6 +1610,11 @@ test('15. React Fiber mediaPlayerInstance soft pause/play A/V resync on backup e
 
     await harness.win.fetch('https://usher.ttvnw.net/api/channel/hls/synctestplayer.m3u8?player_type=site&token=primary&sig=s');
 
+    // Initial clean primary poll sets hasSeenCleanLive=true before mid-roll hits
+    primaryAd = false;
+    await harness.win.fetch('https://video-weaver.ttvnw.net/syncplayer/primary.m3u8');
+    primaryAd = true;
+
     // Poll 1: enter backup -> triggers 1 soft pause + 150ms delayed play
     await harness.win.fetch('https://video-weaver.ttvnw.net/syncplayer/primary.m3u8');
     assert.equal(pauseCalls, 1, 'Entering backup should pause player for A/V resync');
@@ -1791,9 +1813,11 @@ test('17. Player-anchored Fiber walk, Tier 2 exit skips resync, frame-stall watc
     const adPlaylist = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,Amazon|1\nhttps://stitched-ad.example/ad.ts';
     const cleanBackup = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:2\n#EXTINF:2.0,live\nhttps://backup.ttvnw.net/w17/b2.ts';
     const cleanPrimary = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:3\n#EXTINF:2.0,live\nhttps://video-edge.ttvnw.net/w17/p3.ts';
-    let isAd = true;
+    let isAd = false;
     let hardReloadCalls = 0;
-    mockPlayer.load = () => { hardReloadCalls++; };
+    const loadedPaths = [];
+    mockPlayer.getPath = () => 'https://usher.ttvnw.net/api/channel/hls/fiberwatch.m3u8';
+    mockPlayer.load = (p) => { loadedPaths.push(p); hardReloadCalls++; };
 
     const fetchImpl = async (input) => {
         const url = typeof input === 'string' ? input : input.url;
@@ -1852,6 +1876,9 @@ test('17. Player-anchored Fiber walk, Tier 2 exit skips resync, frame-stall watc
     harness.documentMock.setVideos([hiddenTinyVideo, mainVideoEl]);
 
     await harness.win.fetch('https://usher.ttvnw.net/api/channel/hls/fiberwatch.m3u8?player_type=site&token=p&sig=s');
+    // Seed clean live playback so mid-roll enter_backup resync triggers
+    await harness.win.fetch('https://video-weaver.ttvnw.net/w17/p.m3u8');
+    isAd = true;
     await harness.win.fetch('https://video-weaver.ttvnw.net/w17/p.m3u8');
 
     assert.equal(pauseCalls, 1);
@@ -1864,6 +1891,7 @@ test('17. Player-anchored Fiber walk, Tier 2 exit skips resync, frame-stall watc
     currentVideoTime += 2.5; // Audio clock keeps advancing, frames do not!
     runDueTimers(nowRef.value + 2500);
     assert.equal(hardReloadCalls, 1, 'Video-only frame stall on visible tab must trigger hard recovery');
+    assert.deepEqual(loadedPaths, ['https://usher.ttvnw.net/api/channel/hls/fiberwatch.m3u8']);
     assert.equal(harness.win.__twitchAdStripDebug.lastSyncAction.reason, 'stall_watchdog');
 
     // 17c. Hidden tab must NOT trigger video-only frame stall recovery
@@ -1921,4 +1949,268 @@ test('17. Player-anchored Fiber walk, Tier 2 exit skips resync, frame-stall watc
     const modWrappedCode = await modBlobHarness.blobs.get(modBlobWorker.scriptURL).text();
     assert.ok(modWrappedCode.includes('import("blob:https://www.twitch.tv/esm-worker")'));
     assert.ok(!modWrappedCode.includes('ESM_BODY_MARKER'), 'Module blob worker must not inline static import body');
+});
+
+test('18. Pre-roll pacing & retry cooldown, preserved lastBackupAttempts diagnostics, parallel batching with partial backup caching, and pre-roll no-pause / safe hard reload', async () => {
+    // 18a. Pre-roll keptCount===0 pacing via virtual timers + reset on clean live
+    const nowRef = { value: 2000000 };
+    const timers = [];
+    let nextTimerId = 1;
+    const virtualSetTimeout = (fn, delay) => {
+        const entry = { id: nextTimerId++, fn, at: nowRef.value + (delay || 0), cleared: false };
+        timers.push(entry);
+        return entry;
+    };
+    const virtualClearTimeout = (entry) => {
+        if (entry && typeof entry === 'object') {
+            entry.cleared = true;
+        }
+    };
+    const runDueTimers = (targetTime) => {
+        nowRef.value = targetTime;
+        let progressed = true;
+        while (progressed) {
+            progressed = false;
+            timers.sort((a, b) => a.at - b.at);
+            for (let i = 0; i < timers.length; i++) {
+                const t = timers[i];
+                if (!t.cleared && t.at <= nowRef.value) {
+                    t.cleared = true;
+                    t.fn();
+                    progressed = true;
+                    break;
+                }
+            }
+        }
+    };
+
+    const master18 = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A",FRAME-RATE=60\nhttps://video-weaver.ttvnw.net/p18/live.m3u8';
+    const preRollAd = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="2026-12-15T00:00:00Z",DURATION=15.0,X-TV-TWITCH-AD-ROLL-TYPE="PREROLL"\n#EXTINF:2.0,Amazon|1\nhttps://stitched-ad.example/ad1.ts';
+    const cleanLive = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:50\n#EXTINF:2.0,live\nhttps://video-edge.ttvnw.net/p18/live50.ts';
+
+    let mode = 'ad';
+    const paceHarness = createWindowHarness({
+        args: ['strip-only'],
+        useSubstitutedArgs: true,
+        nowRef,
+        setTimeoutImpl: virtualSetTimeout,
+        clearTimeoutImpl: virtualClearTimeout,
+        fetchImpl: async (input) => {
+            const url = typeof input === 'string' ? input : input.url;
+            if (url.startsWith('https://usher.ttvnw.net/api/channel/hls/pace18.m3u8')) {
+                return new Response(master18, { status: 200 });
+            }
+            if (url === 'https://video-weaver.ttvnw.net/p18/live.m3u8') {
+                return new Response(mode === 'ad' ? preRollAd : cleanLive, { status: 200 });
+            }
+            return new Response('404', { status: 404 });
+        }
+    });
+
+    await paceHarness.win.fetch('https://usher.ttvnw.net/api/channel/hls/pace18.m3u8?player_type=site&token=a&sig=b');
+
+    // Poll 1: immediate 0-segment response
+    let poll1Done = false;
+    await paceHarness.win.fetch('https://video-weaver.ttvnw.net/p18/live.m3u8').then(() => { poll1Done = true; });
+    assert.equal(poll1Done, true);
+
+    // Poll 2: suspended waiting for emptyPlaylistDelayMs (1800ms)
+    let poll2Done = false;
+    const poll2Promise = paceHarness.win.fetch('https://video-weaver.ttvnw.net/p18/live.m3u8').then(() => {
+        poll2Done = true;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(poll2Done, false, 'Second consecutive empty pre-roll poll must pace by emptyPlaylistDelayMs');
+    runDueTimers(nowRef.value + 1800);
+    await poll2Promise;
+    assert.equal(poll2Done, true);
+    assert.equal(nowRef.value, 2001800);
+
+    // Clean live poll resets emptyPlaylistStreak so next ad poll returns immediately
+    mode = 'clean';
+    await paceHarness.win.fetch('https://video-weaver.ttvnw.net/p18/live.m3u8');
+    await paceHarness.win.fetch('https://video-weaver.ttvnw.net/p18/live.m3u8');
+    mode = 'ad';
+    const immediateAfterReset = await paceHarness.win.fetch('https://video-weaver.ttvnw.net/p18/live.m3u8');
+    assert.equal(immediateAfterReset.status, 200);
+    assert.equal(nowRef.value, 2001800);
+
+    // 18b. lastBackupAttempts survives >30 status events + pre-roll cooldown=4000ms + parallel batching + partial (>=6 live) caching + pre-roll no-pause + safe hard reload without getPath/getSrc
+    const nowRef2 = { value: 3000000 };
+    const timers2 = [];
+    let tid2 = 1;
+    const vSetTimeout2 = (fn, delay) => {
+        const entry = { id: tid2++, fn, at: nowRef2.value + (delay || 0), cleared: false };
+        timers2.push(entry);
+        return entry;
+    };
+    const vClearTimeout2 = (entry) => {
+        if (entry && typeof entry === 'object') {
+            entry.cleared = true;
+        }
+    };
+    const runTimers2 = (targetTime) => {
+        nowRef2.value = targetTime;
+        let progressed = true;
+        while (progressed) {
+            progressed = false;
+            timers2.sort((a, b) => a.at - b.at);
+            for (let i = 0; i < timers2.length; i++) {
+                const t = timers2[i];
+                if (!t.cleared && t.at <= nowRef2.value) {
+                    t.cleared = true;
+                    t.fn();
+                    progressed = true;
+                    break;
+                }
+            }
+        }
+    };
+
+    const backupPartial8Lines = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-MEDIA-SEQUENCE:90'
+    ];
+    for (let i = 0; i < 8; i++) {
+        backupPartial8Lines.push('#EXTINF:2.0,live', `https://backup.ttvnw.net/android/live${90 + i}.ts`);
+    }
+    backupPartial8Lines.push('#EXTINF:2.0,Amazon|1', 'https://stitched-ad.example/tail_ad.ts');
+    const backupPartial8 = backupPartial8Lines.join('\n');
+
+    const mixedVodAd = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,live\nhttps://live.example/v0.ts\n#EXTINF:2.0,Amazon|1\nhttps://stitched-ad.example/vad1.ts\n#EXT-X-ENDLIST';
+    let androidCleanReady = false;
+    let gqlTotal = 0;
+    const backupUshersRequested = [];
+
+    const batchHarness = createWindowHarness({
+        nowRef: nowRef2,
+        setTimeoutImpl: vSetTimeout2,
+        clearTimeoutImpl: vClearTimeout2,
+        fetchImpl: async (input, init) => {
+            const url = typeof input === 'string' ? input : input.url;
+            if (url === 'https://gql.twitch.tv/gql') {
+                gqlTotal++;
+                const body = JSON.parse(init.body);
+                if (!androidCleanReady) {
+                    return new Response('err', { status: 503 });
+                }
+                const pt = body.variables.playerType;
+                return new Response(
+                    JSON.stringify({
+                        data: {
+                            streamPlaybackAccessToken: {
+                                value: pt + '|' + (body.query.includes('"android"') ? 'android' : 'web'),
+                                signature: 'sig'
+                            }
+                        }
+                    }),
+                    { status: 200 }
+                );
+            }
+            if (url.startsWith('https://usher.ttvnw.net/api/channel/hls/batch18.m3u8')) {
+                if (url.includes('token=primary')) {
+                    return new Response(master18, { status: 200 });
+                }
+                const u = new URL(url);
+                const key = u.searchParams.get('platform') + ':' + u.searchParams.get('player_type');
+                backupUshersRequested.push(key);
+                return new Response(
+                    `#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.64002A",FRAME-RATE=60\nhttps://backup.ttvnw.net/${key}/m.m3u8`,
+                    { status: 200 }
+                );
+            }
+            if (url === 'https://video-weaver.ttvnw.net/p18/live.m3u8') {
+                return new Response(preRollAd, { status: 200 });
+            }
+            if (url === 'https://video-weaver.ttvnw.net/p18/vod_overflow.m3u8') {
+                return new Response(mixedVodAd, { status: 200 });
+            }
+            if (url.startsWith('https://backup.ttvnw.net/')) {
+                if (url.includes('/android:site/m.m3u8')) {
+                    return new Response(backupPartial8, { status: 200 });
+                }
+                return new Response(preRollAd, { status: 200 });
+            }
+            return new Response('404', { status: 404 });
+        }
+    });
+
+    let prerollPauses = 0;
+    let bareLoadCalls = 0;
+    const safePlayer = {
+        load() { bareLoadCalls++; }, // Intentionally omit getPath and getSrc!
+        pause() { prerollPauses++; },
+        play() { return Promise.resolve(); },
+        isPaused() { return false; }
+    };
+    batchHarness.documentMock.setRootElement({
+        __reactFiber$b18: {
+            memoizedProps: { mediaPlayerInstance: safePlayer }
+        }
+    });
+    const vid18 = {
+        paused: false,
+        ended: false,
+        videoWidth: 1920,
+        videoHeight: 1080,
+        currentTime: 5.0,
+        getBoundingClientRect: () => ({ width: 1280, height: 720 }),
+        getVideoPlaybackQuality: () => ({ totalVideoFrames: 100 })
+    };
+    batchHarness.documentMock.setVideos([vid18]);
+
+    await batchHarness.win.fetch('https://usher.ttvnw.net/api/channel/hls/batch18.m3u8?player_type=site&token=primary&sig=s');
+
+    // First pre-roll poll fails all 9 backups -> logs 9 backup_attempt diagnostics + enters 4000ms preroll cooldown
+    await batchHarness.win.fetch('https://video-weaver.ttvnw.net/p18/live.m3u8');
+    assert.equal(gqlTotal, 9);
+    assert.equal(batchHarness.win.__twitchAdStripDebug.lastBackupAttempts.length, 9);
+
+    // Overflow the 30-entry events ring buffer with 35 status events -> lastBackupAttempts must NOT be evicted
+    for (let s = 0; s < 35; s++) {
+        await batchHarness.win.fetch('https://video-weaver.ttvnw.net/p18/vod_overflow.m3u8');
+    }
+    assert.equal(batchHarness.win.__twitchAdStripDebug.events.length, 30);
+    assert.equal(
+        batchHarness.win.__twitchAdStripDebug.events.some((e) => e.event === 'backup_attempt'),
+        false,
+        '35 status events should have evicted backup_attempt from events ring buffer'
+    );
+    assert.equal(
+        batchHarness.win.__twitchAdStripDebug.lastBackupAttempts.length,
+        9,
+        'lastBackupAttempts must retain backup diagnostics even after events overflow'
+    );
+
+    // Pre-roll cooldown uses 4000ms (still blocked at +3900ms, unlocked at +4100ms)
+    nowRef2.value = 3003900;
+    await batchHarness.win.fetch('https://video-weaver.ttvnw.net/p18/live.m3u8');
+    assert.equal(gqlTotal, 9, 'Pre-roll must still be in 4000ms cooldown before 3004000');
+
+    // Past 4000ms pre-roll cooldown (nowRef2 > 3004000): parallel batches find & cache partial android:site (>=6 live)
+    nowRef2.value = 3004100;
+    androidCleanReady = true;
+    const gqlBeforeBatch = gqlTotal;
+    const batchRes = await batchHarness.win.fetch('https://video-weaver.ttvnw.net/p18/live.m3u8');
+    const batchText = await batchRes.text();
+    assert.ok(batchText.includes('https://backup.ttvnw.net/android/live90.ts'), 'Parallel batching must find partial android:site profile (>=6 live)');
+    assert.ok(!batchText.includes('tail_ad.ts'));
+    assert.equal(gqlTotal, gqlBeforeBatch + 9, 'Should probe sequential (2) + parallel batches across profiles');
+
+    // Next poll reuses cached partial android:site activeBackup without extra GQL calls
+    const cachedPartialRes = await batchHarness.win.fetch('https://video-weaver.ttvnw.net/p18/live.m3u8');
+    assert.ok((await cachedPartialRes.text()).includes('https://backup.ttvnw.net/android/live90.ts'));
+    assert.equal(gqlTotal, gqlBeforeBatch + 9, 'Cached >=6-live partial backup must avoid GQL re-search');
+
+    // Pre-roll entry (hasSeenCleanLive === false) must NOT trigger enter_backup pause!
+    assert.equal(prerollPauses, 0, 'Pre-roll startup must not call pause() on enter_backup');
+
+    // Stall watchdog at +3000ms + 2500ms fires hard recovery -> must NOT call bare player.load()!
+    runTimers2(nowRef2.value + 3000);
+    runTimers2(nowRef2.value + 2500);
+    assert.equal(bareLoadCalls, 0, 'Hard recovery must never call player.load() without getPath/src');
+    assert.equal(prerollPauses, 1, 'Hard recovery should fall back to pause/play when getPath/getSrc absent');
+    assert.equal(batchHarness.win.__twitchAdStripDebug.lastSyncAction.reason, 'stall_watchdog');
 });

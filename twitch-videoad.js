@@ -2,7 +2,7 @@
 (function() {
     'use strict';
     const GUARD_KEY = Symbol.for('twitch.videoad.strip.v1');
-    const SCRIPT_VERSION = '1.6.0';
+    const SCRIPT_VERSION = '1.7.0';
     if (window[GUARD_KEY]) {
         return;
     }
@@ -20,6 +20,7 @@
         backupProfiles: [
             { playerType: 'embed', platform: 'web' },
             { playerType: 'popout', platform: 'web' },
+            { playerType: 'frontpage', platform: 'web' },
             { playerType: 'autoplay', platform: 'web' },
             { playerType: 'picture-in-picture', platform: 'web' },
             { playerType: 'site', platform: 'android' },
@@ -34,7 +35,9 @@
         backupTokenTtlMs: 12 * 60 * 1000,
         backupRequestTimeoutMs: 2500,
         backupRetryCooldownMs: 6000,
-        maxBackupSearchMs: 4500,
+        prerollRetryCooldownMs: 4000,
+        emptyPlaylistDelayMs: 1800,
+        maxBackupSearchMs: 6500,
         maxActiveBackupMisses: 1,
         cleanPollsRequired: 2,
         syncPlayerOnSwap: true,
@@ -208,7 +211,9 @@
                 inAdBreak: existing ? existing.inAdBreak : false,
                 wasUsingBackup: existing ? existing.wasUsingBackup : false,
                 hasSeenCleanLive: existing ? existing.hasSeenCleanLive : false,
-                cleanPollStreak: existing ? existing.cleanPollStreak : 0
+                cleanPollStreak: existing ? existing.cleanPollStreak : 0,
+                emptyPlaylistStreak: existing ? (existing.emptyPlaylistStreak || 0) : 0,
+                lastEmptyPlaylistAt: existing ? (existing.lastEmptyPlaylistAt || 0) : 0
             };
             setBoundedMap(streamInfos, info.channelName, info, config.maxCachedChannels);
             for (let i = 0; i < variants.length; i++) {
@@ -1195,7 +1200,7 @@
             let bestPartial = primaryAttempt.ok && primaryAttempt.parsed.liveSegmentCount > 0
                 ? primaryAttempt
                 : null;
-            if (!targetVariant || !targetVariant.isAudioOnly) {
+            if (primaryAttempt.ok && (!targetVariant || !targetVariant.isAudioOnly)) {
                 const lowMatch = selectLowResVariant(
                     backupEntry.variants,
                     match.variant.url,
@@ -1332,18 +1337,15 @@
             const targetCodecFamily = targetVariant ? targetVariant.codecFamily : '';
             info.backupSearchPromise = (async function() {
                 let bestPartialResult = null;
+                let bestPartialCandidate = null;
                 const searchStartedAt = Date.now();
-                for (let i = 0; i < order.length; i++) {
-                    if (i > 0 && Date.now() - searchStartedAt >= config.maxBackupSearchMs) {
-                        break;
-                    }
-                    const profile = order[i];
+                async function probeProfile(profile) {
                     const profileKey = getProfileKey(profile);
                     try {
                         const backupDeviceId = generateDeviceId();
                         const token = await fetchPlaybackAccessToken(info.channelName, profile, backupDeviceId);
                         if (!token) {
-                            continue;
+                            return null;
                         }
                         const master = await fetchBackupMaster(
                             info.channelName,
@@ -1353,7 +1355,7 @@
                             targetCodecFamily
                         );
                         if (!master) {
-                            continue;
+                            return null;
                         }
                         const candidate = {
                             profileKey: profileKey,
@@ -1362,39 +1364,85 @@
                             expiresAt: Date.now() + config.backupTokenTtlMs
                         };
                         const testMedia = await fetchCleanMediaFromBackup(candidate, targetVariant);
-                        if (testMedia && testMedia.clean) {
-                            info.activeBackup = candidate;
-                            info.activeBackupMisses = 0;
-                            info.lastWorkingProfile = profile;
-                            info.nextBackupSearchAt = 0;
-                            emitStatus({
-                                state: 'diag',
-                                event: 'backup_attempt',
-                                playerType: profileKey,
-                                stage: 'media',
-                                ok: true,
-                                httpStatus: 200,
-                                adCount: 0,
-                                liveCount: testMedia.liveSegmentCount
-                            });
-                            logDebug('Using backup profile:', profileKey, testMedia.qualityLabel);
-                            return { candidate: candidate, initialResult: testMedia };
-                        }
-                        if (
-                            testMedia &&
-                            testMedia.partial &&
-                            (!bestPartialResult || testMedia.liveSegmentCount > bestPartialResult.liveSegmentCount)
-                        ) {
-                            bestPartialResult = testMedia;
-                        }
+                        return {
+                            profile: profile,
+                            profileKey: profileKey,
+                            candidate: candidate,
+                            testMedia: testMedia
+                        };
                     } catch (err) {
                         logDebug('Backup profile failed:', profileKey, err && err.message);
+                        return null;
+                    }
+                }
+                function recordResult(res) {
+                    if (!res || !res.testMedia) {
+                        return null;
+                    }
+                    if (res.testMedia.clean) {
+                        info.activeBackup = res.candidate;
+                        info.activeBackupMisses = 0;
+                        info.lastWorkingProfile = res.profile;
+                        info.nextBackupSearchAt = 0;
+                        emitStatus({
+                            state: 'diag',
+                            event: 'backup_attempt',
+                            playerType: res.profileKey,
+                            stage: 'media',
+                            ok: true,
+                            httpStatus: 200,
+                            adCount: 0,
+                            liveCount: res.testMedia.liveSegmentCount
+                        });
+                        logDebug('Using backup profile:', res.profileKey, res.testMedia.qualityLabel);
+                        return { candidate: res.candidate, initialResult: res.testMedia };
+                    }
+                    if (
+                        res.testMedia.partial &&
+                        (!bestPartialResult || res.testMedia.liveSegmentCount > bestPartialResult.liveSegmentCount)
+                    ) {
+                        bestPartialResult = res.testMedia;
+                        bestPartialCandidate = res.candidate;
+                    }
+                    return null;
+                }
+                const seqLimit = Math.min(2, order.length);
+                for (let i = 0; i < seqLimit; i++) {
+                    if (i > 0 && Date.now() - searchStartedAt >= config.maxBackupSearchMs) {
+                        break;
+                    }
+                    const found = recordResult(await probeProfile(order[i]));
+                    if (found) {
+                        return found;
+                    }
+                }
+                for (let i = seqLimit; i < order.length; i += 3) {
+                    if (Date.now() - searchStartedAt >= config.maxBackupSearchMs) {
+                        break;
+                    }
+                    const batch = order.slice(i, i + 3);
+                    const batchResults = await Promise.all(batch.map(probeProfile));
+                    for (let b = 0; b < batchResults.length; b++) {
+                        const found = recordResult(batchResults[b]);
+                        if (found) {
+                            return found;
+                        }
                     }
                 }
                 if (bestPartialResult && bestPartialResult.liveSegmentCount > (primaryLiveCount || 0)) {
+                    if (bestPartialCandidate && bestPartialResult.liveSegmentCount >= 6) {
+                        info.activeBackup = bestPartialCandidate;
+                        info.activeBackupMisses = 0;
+                        info.lastWorkingProfile = bestPartialCandidate.profile;
+                        info.nextBackupSearchAt = 0;
+                        return { candidate: bestPartialCandidate, initialResult: bestPartialResult };
+                    }
                     return { candidate: null, initialResult: bestPartialResult };
                 }
-                info.nextBackupSearchAt = Date.now() + config.backupRetryCooldownMs;
+                const cooldownMs = (primaryLiveCount || 0) === 0
+                    ? (config.prerollRetryCooldownMs || config.backupRetryCooldownMs)
+                    : config.backupRetryCooldownMs;
+                info.nextBackupSearchAt = Date.now() + cooldownMs;
                 return null;
             })();
             try {
@@ -1496,6 +1544,11 @@
                 return false;
             }
         }
+        function delayMs(ms) {
+            return new Promise(function(resolve) {
+                setTimeout(resolve, ms);
+            });
+        }
         async function handleCleanPoll(info, targetVariant, response, urlStr, rawText, fallbackResponse) {
             if (info && info.inAdBreak) {
                 info.cleanPollStreak++;
@@ -1511,6 +1564,8 @@
                             const heldBackup = await fetchCleanMediaFromBackup(info.activeBackup, targetVariant);
                             if (heldBackup && (heldBackup.clean || (heldBackup.partial && heldBackup.liveSegmentCount >= 6))) {
                                 info.activeBackupMisses = 0;
+                                info.emptyPlaylistStreak = 0;
+                                info.lastEmptyPlaylistAt = 0;
                                 const rawPrimarySeqMatch = rawText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
                                 const rawPrimarySeq = rawPrimarySeqMatch ? parseInt(rawPrimarySeqMatch[1], 10) : -1;
                                 const rawBackupSeqMatch = heldBackup.text.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
@@ -1518,6 +1573,7 @@
                                 emitStatus({
                                     state: 'blocking',
                                     enteredBackup: false,
+                                    hasSeenCleanLive: Boolean(info.hasSeenCleanLive),
                                     playerType: heldBackup.playerType,
                                     qualityLabel: heldBackup.qualityLabel,
                                     primaryCodec: targetVariant ? targetVariant.codecFamily : '',
@@ -1541,6 +1597,8 @@
                 info.activeBackup = null;
                 info.activeBackupMisses = 0;
                 info.cleanPollStreak = 0;
+                info.emptyPlaylistStreak = 0;
+                info.lastEmptyPlaylistAt = 0;
                 const pSeqMatch = rawText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
                 const pSeq = pSeqMatch ? parseInt(pSeqMatch[1], 10) : -1;
                 emitStatus({
@@ -1583,7 +1641,9 @@
                         inAdBreak: false,
                         wasUsingBackup: false,
                         hasSeenCleanLive: false,
-                        cleanPollStreak: 0
+                        cleanPollStreak: 0,
+                        emptyPlaylistStreak: 0,
+                        lastEmptyPlaylistAt: 0
                     };
                     setBoundedMap(streamInfos, info.channelName, info, config.maxCachedChannels);
                     for (let i = 0; i < variants.length; i++) {
@@ -1648,7 +1708,9 @@
                                 inAdBreak: false,
                                 wasUsingBackup: false,
                                 hasSeenCleanLive: false,
-                                cleanPollStreak: 0
+                                cleanPollStreak: 0,
+                                emptyPlaylistStreak: 0,
+                                lastEmptyPlaylistAt: 0
                             };
                             setBoundedMap(streamInfos, info.channelName, info, config.maxCachedChannels);
                         }
@@ -1664,6 +1726,8 @@
                         }
                         if (info && detection.hasLiveSegments) {
                             info.hasSeenCleanLive = true;
+                            info.emptyPlaylistStreak = 0;
+                            info.lastEmptyPlaylistAt = 0;
                         }
                         return handleCleanPoll(info, targetVariant, response, urlStr, rawText, response);
                     }
@@ -1674,6 +1738,10 @@
                             setBoundedMap(lastLivePlaylistsByUrl, urlStr, tagsSnap, 64);
                             if (response.url && response.url !== urlStr) {
                                 setBoundedMap(lastLivePlaylistsByUrl, response.url, tagsSnap, 64);
+                            }
+                            if (info) {
+                                info.emptyPlaylistStreak = 0;
+                                info.lastEmptyPlaylistAt = 0;
                             }
                         }
                         return handleCleanPoll(
@@ -1694,6 +1762,8 @@
                         if (backup) {
                             const enteredBackup = !info.wasUsingBackup;
                             info.wasUsingBackup = true;
+                            info.emptyPlaylistStreak = 0;
+                            info.lastEmptyPlaylistAt = 0;
                             const primarySeqMatch = rawText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
                             const rawPrimarySeq = primarySeqMatch ? parseInt(primarySeqMatch[1], 10) : -1;
                             const backupSeqMatch = backup.text.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
@@ -1701,6 +1771,7 @@
                             emitStatus({
                                 state: 'blocking',
                                 enteredBackup: enteredBackup,
+                                hasSeenCleanLive: Boolean(info.hasSeenCleanLive),
                                 playerType: backup.playerType,
                                 qualityLabel: backup.qualityLabel,
                                 primaryCodec: targetVariant ? targetVariant.codecFamily : '',
@@ -1716,6 +1787,10 @@
                     }
                     const stripped = stripAdsFromM3U8(rawText);
                     if (!parsed.isVod && stripped.keptCount > 0) {
+                        if (info) {
+                            info.emptyPlaylistStreak = 0;
+                            info.lastEmptyPlaylistAt = 0;
+                        }
                         const liveSnap = stripPrefetchLines(stripped.text);
                         setBoundedMap(lastLivePlaylistsByUrl, urlStr, liveSnap, 64);
                         if (response.url && response.url !== urlStr) {
@@ -1727,6 +1802,10 @@
                             lastLivePlaylistsByUrl.get(urlStr) ||
                             lastLivePlaylistsByUrl.get(response.url || '');
                         if (heldPlaylist) {
+                            if (info) {
+                                info.emptyPlaylistStreak = 0;
+                                info.lastEmptyPlaylistAt = 0;
+                            }
                             emitStatus({
                                 state: 'stripping',
                                 strippedCount: stripped.strippedCount,
@@ -1736,6 +1815,16 @@
                                 isHevc: info ? info.hevcDetected : false
                             });
                             return buildModifiedResponse(response, urlStr, heldPlaylist);
+                        }
+                        if (info) {
+                            if (info.emptyPlaylistStreak > 0 && config.emptyPlaylistDelayMs > 0) {
+                                const elapsed = Date.now() - (info.lastEmptyPlaylistAt || 0);
+                                if (elapsed < config.emptyPlaylistDelayMs) {
+                                    await delayMs(config.emptyPlaylistDelayMs - elapsed);
+                                }
+                            }
+                            info.emptyPlaylistStreak = (info.emptyPlaylistStreak || 0) + 1;
+                            info.lastEmptyPlaylistAt = Date.now();
                         }
                     }
                     emitStatus({
@@ -1934,6 +2023,7 @@
         lastStatus: null,
         playerSyncCount: 0,
         lastSyncAction: null,
+        lastBackupAttempts: [],
         events: []
     };
     function pushDebugEvent(entry) {
@@ -2261,32 +2351,46 @@
                 } catch (_) {}
             }
             if (forceHard) {
-                if (player && typeof player.load === 'function') {
-                    player.load();
-                    setTimeout(function() {
-                        try {
-                            const r = player.play();
-                            if (r && typeof r.catch === 'function') {
-                                r.catch(function() {});
-                            }
-                            restoreAudio();
-                        } catch (_) {}
-                    }, 150);
-                } else if (player && typeof player.getSrc === 'function' && typeof player.setSrc === 'function') {
-                    const src = player.getSrc();
-                    if (src) {
-                        player.setSrc(src);
+                let reloaded = false;
+                if (player && typeof player.getPath === 'function' && typeof player.load === 'function') {
+                    const path = player.getPath();
+                    if (typeof path === 'string' && path.length > 0) {
+                        reloaded = true;
+                        player.load(path);
+                        setTimeout(function() {
+                            try {
+                                const r = player.play();
+                                if (r && typeof r.catch === 'function') {
+                                    r.catch(function() {});
+                                }
+                                restoreAudio();
+                            } catch (_) {}
+                        }, 150);
                     }
-                    setTimeout(function() {
-                        try {
-                            const r = player.play();
-                            if (r && typeof r.catch === 'function') {
-                                r.catch(function() {});
-                            }
-                            restoreAudio();
-                        } catch (_) {}
-                    }, 150);
-                } else if (player) {
+                }
+                if (!reloaded && player && typeof player.getSrc === 'function' && typeof player.setSrc === 'function') {
+                    const src = player.getSrc();
+                    if (typeof src === 'string' && src.length > 0) {
+                        reloaded = true;
+                        player.setSrc(src);
+                        setTimeout(function() {
+                            try {
+                                const r = player.play();
+                                if (r && typeof r.catch === 'function') {
+                                    r.catch(function() {});
+                                }
+                                restoreAudio();
+                            } catch (_) {}
+                        }, 150);
+                    }
+                }
+                if (!reloaded && player) {
+                    if (video && video.buffered && video.buffered.length > 0) {
+                        const end = video.buffered.end(video.buffered.length - 1);
+                        if (end - video.currentTime > 1.5) {
+                            video.currentTime = Math.max(0, end - 0.5);
+                        }
+                    }
                     player.pause();
                     setTimeout(function() {
                         try {
@@ -2297,7 +2401,7 @@
                             restoreAudio();
                         } catch (_) {}
                     }, 250);
-                } else if (video) {
+                } else if (!reloaded && video) {
                     if (video.buffered && video.buffered.length > 0) {
                         const end = video.buffered.end(video.buffered.length - 1);
                         if (end - video.currentTime > 1.5) {
@@ -2432,7 +2536,7 @@
             return;
         }
         if (status.state === 'diag') {
-            pushDebugEvent({
+            const diagEntry = {
                 event: status.event || 'diag',
                 playerType: status.playerType || '',
                 stage: status.stage || '',
@@ -2440,7 +2544,14 @@
                 httpStatus: status.httpStatus || 0,
                 adCount: status.adCount || 0,
                 liveCount: status.liveCount || 0
-            });
+            };
+            pushDebugEvent(diagEntry);
+            if (diagEntry.event === 'backup_attempt') {
+                debugState.lastBackupAttempts.push(Object.assign({ ts: Date.now() }, diagEntry));
+                if (debugState.lastBackupAttempts.length > 12) {
+                    debugState.lastBackupAttempts.shift();
+                }
+            }
             return;
         }
         debugState.lastStatus = {
@@ -2463,7 +2574,9 @@
         pushDebugEvent(Object.assign({ event: 'status' }, debugState.lastStatus));
         updateStatusBanner(status);
         if (status.state === 'blocking' && status.enteredBackup) {
-            resyncTwitchPlayer('enter_backup', false);
+            if (status.hasSeenCleanLive) {
+                resyncTwitchPlayer('enter_backup', false);
+            }
             scheduleStallRecovery(status);
         } else if (status.state === 'clean' && status.recoveredFromAd) {
             if (status.hadBackup) {
