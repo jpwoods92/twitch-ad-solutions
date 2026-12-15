@@ -2014,22 +2014,28 @@ test('18. Pre-roll pacing & retry cooldown, preserved lastBackupAttempts diagnos
     await paceHarness.win.fetch('https://video-weaver.ttvnw.net/p18/live.m3u8').then(() => { poll1Done = true; });
     assert.equal(poll1Done, true);
 
-    // Poll 2: suspended waiting for emptyPlaylistDelayMs (1800ms)
-    let poll2Done = false;
-    const poll2Promise = paceHarness.win.fetch('https://video-weaver.ttvnw.net/p18/live.m3u8').then(() => {
-        poll2Done = true;
+    // Poll 2: suspended waiting for emptyPlaylistDelayMs (1800ms); flips to clean during wait -> re-checks & returns live immediately after sleep!
+    let poll2Res = null;
+    const prevTimerCount = timers.length;
+    const poll2Promise = paceHarness.win.fetch('https://video-weaver.ttvnw.net/p18/live.m3u8').then((res) => {
+        poll2Res = res;
     });
-    await Promise.resolve();
-    await Promise.resolve();
-    assert.equal(poll2Done, false, 'Second consecutive empty pre-roll poll must pace by emptyPlaylistDelayMs');
+    for (let m = 0; m < 10 && timers.length === prevTimerCount; m++) {
+        await Promise.resolve();
+    }
+    assert.ok(timers.length > prevTimerCount, 'delayMs timer must be registered before advancing virtual clock');
+    assert.equal(poll2Res, null, 'Second consecutive empty pre-roll poll must pace by emptyPlaylistDelayMs');
+    mode = 'clean';
     runDueTimers(nowRef.value + 1800);
     await poll2Promise;
-    assert.equal(poll2Done, true);
+    assert.ok(poll2Res);
+    assert.ok(
+        (await poll2Res.text()).includes('https://video-edge.ttvnw.net/p18/live50.ts'),
+        'Post-sleep re-check must return newly arrived live segments instead of stale 0-segment playlist'
+    );
     assert.equal(nowRef.value, 2001800);
 
-    // Clean live poll resets emptyPlaylistStreak so next ad poll returns immediately
-    mode = 'clean';
-    await paceHarness.win.fetch('https://video-weaver.ttvnw.net/p18/live.m3u8');
+    // Complete 2nd clean poll so inAdBreak clears, then verify next ad poll returns immediately without waiting
     await paceHarness.win.fetch('https://video-weaver.ttvnw.net/p18/live.m3u8');
     mode = 'ad';
     const immediateAfterReset = await paceHarness.win.fetch('https://video-weaver.ttvnw.net/p18/live.m3u8');
@@ -2081,6 +2087,7 @@ test('18. Pre-roll pacing & retry cooldown, preserved lastBackupAttempts diagnos
 
     const mixedVodAd = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,live\nhttps://live.example/v0.ts\n#EXTINF:2.0,Amazon|1\nhttps://stitched-ad.example/vad1.ts\n#EXT-X-ENDLIST';
     let androidCleanReady = false;
+    let androidMediaStatus = 200;
     let gqlTotal = 0;
     const backupUshersRequested = [];
 
@@ -2129,6 +2136,9 @@ test('18. Pre-roll pacing & retry cooldown, preserved lastBackupAttempts diagnos
             }
             if (url.startsWith('https://backup.ttvnw.net/')) {
                 if (url.includes('/android:site/m.m3u8')) {
+                    if (androidMediaStatus !== 200) {
+                        return new Response('backup down', { status: androidMediaStatus });
+                    }
                     return new Response(backupPartial8, { status: 200 });
                 }
                 return new Response(preRollAd, { status: 200 });
@@ -2213,4 +2223,13 @@ test('18. Pre-roll pacing & retry cooldown, preserved lastBackupAttempts diagnos
     assert.equal(bareLoadCalls, 0, 'Hard recovery must never call player.load() without getPath/src');
     assert.equal(prerollPauses, 1, 'Hard recovery should fall back to pause/play when getPath/getSrc absent');
     assert.equal(batchHarness.win.__twitchAdStripDebug.lastSyncAction.reason, 'stall_watchdog');
+
+    // If backup fails later while primary still has keptCount===0 (pre-roll), Tier 2 holds the snapshotted backup playlist
+    androidCleanReady = false;
+    androidMediaStatus = 503;
+    await batchHarness.win.fetch('https://video-weaver.ttvnw.net/p18/live.m3u8');
+    const heldBackupFallback = await batchHarness.win.fetch('https://video-weaver.ttvnw.net/p18/live.m3u8');
+    const heldBackupText = await heldBackupFallback.text();
+    assert.ok(heldBackupText.includes('https://backup.ttvnw.net/android/live90.ts'), 'Tier 2 must hold prior clean backup snapshot when backups fail');
+    assert.equal(batchHarness.win.__twitchAdStripDebug.lastStatus.heldLastLive, true);
 });

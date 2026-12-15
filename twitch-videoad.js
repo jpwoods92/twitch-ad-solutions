@@ -2,7 +2,7 @@
 (function() {
     'use strict';
     const GUARD_KEY = Symbol.for('twitch.videoad.strip.v1');
-    const SCRIPT_VERSION = '1.7.0';
+    const SCRIPT_VERSION = '1.7.1';
     if (window[GUARD_KEY]) {
         return;
     }
@@ -1566,6 +1566,10 @@
                                 info.activeBackupMisses = 0;
                                 info.emptyPlaylistStreak = 0;
                                 info.lastEmptyPlaylistAt = 0;
+                                setBoundedMap(lastLivePlaylistsByUrl, urlStr, heldBackup.text, 64);
+                                if (response.url && response.url !== urlStr) {
+                                    setBoundedMap(lastLivePlaylistsByUrl, response.url, heldBackup.text, 64);
+                                }
                                 const rawPrimarySeqMatch = rawText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
                                 const rawPrimarySeq = rawPrimarySeqMatch ? parseInt(rawPrimarySeqMatch[1], 10) : -1;
                                 const rawBackupSeqMatch = heldBackup.text.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
@@ -1764,6 +1768,10 @@
                             info.wasUsingBackup = true;
                             info.emptyPlaylistStreak = 0;
                             info.lastEmptyPlaylistAt = 0;
+                            setBoundedMap(lastLivePlaylistsByUrl, urlStr, backup.text, 64);
+                            if (response.url && response.url !== urlStr) {
+                                setBoundedMap(lastLivePlaylistsByUrl, response.url, backup.text, 64);
+                            }
                             const primarySeqMatch = rawText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
                             const rawPrimarySeq = primarySeqMatch ? parseInt(primarySeqMatch[1], 10) : -1;
                             const backupSeqMatch = backup.text.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
@@ -1785,7 +1793,8 @@
                             return buildModifiedResponse(response, urlStr, backup.text);
                         }
                     }
-                    const stripped = stripAdsFromM3U8(rawText);
+                    let stripped = stripAdsFromM3U8(rawText);
+                    let targetRes = response;
                     if (!parsed.isVod && stripped.keptCount > 0) {
                         if (info) {
                             info.emptyPlaylistStreak = 0;
@@ -1821,6 +1830,68 @@
                                 const elapsed = Date.now() - (info.lastEmptyPlaylistAt || 0);
                                 if (elapsed < config.emptyPlaylistDelayMs) {
                                     await delayMs(config.emptyPlaylistDelayMs - elapsed);
+                                    try {
+                                        const refreshedRes = await realFetch(input, init);
+                                        if (refreshedRes && refreshedRes.ok) {
+                                            const refreshedText = await refreshedRes.clone().text();
+                                            const refreshedParsed = parseMediaM3U8(refreshedText);
+                                            const refreshedDetection = detectAds(refreshedText, refreshedParsed, info.hasSeenCleanLive);
+                                            if (!refreshedDetection.hasAdSegments && !refreshedDetection.hasAdTags) {
+                                                if (!refreshedParsed.isVod && refreshedDetection.hasLiveSegments) {
+                                                    const rSnap = stripPrefetchLines(refreshedText);
+                                                    setBoundedMap(lastLivePlaylistsByUrl, urlStr, rSnap, 64);
+                                                    if (refreshedRes.url && refreshedRes.url !== urlStr) {
+                                                        setBoundedMap(lastLivePlaylistsByUrl, refreshedRes.url, rSnap, 64);
+                                                    }
+                                                    info.hasSeenCleanLive = true;
+                                                    info.emptyPlaylistStreak = 0;
+                                                    info.lastEmptyPlaylistAt = 0;
+                                                }
+                                                return handleCleanPoll(info, targetVariant, refreshedRes, urlStr, refreshedText, refreshedRes);
+                                            }
+                                            if (!refreshedDetection.hasAdSegments && refreshedDetection.hasAdTags) {
+                                                const refreshedTagsOnly = stripAdsFromM3U8(refreshedText);
+                                                if (!refreshedParsed.isVod && refreshedTagsOnly.keptCount > 0) {
+                                                    const rtSnap = stripPrefetchLines(refreshedTagsOnly.text);
+                                                    setBoundedMap(lastLivePlaylistsByUrl, urlStr, rtSnap, 64);
+                                                    if (refreshedRes.url && refreshedRes.url !== urlStr) {
+                                                        setBoundedMap(lastLivePlaylistsByUrl, refreshedRes.url, rtSnap, 64);
+                                                    }
+                                                    info.emptyPlaylistStreak = 0;
+                                                    info.lastEmptyPlaylistAt = 0;
+                                                }
+                                                return handleCleanPoll(
+                                                    info,
+                                                    targetVariant,
+                                                    refreshedRes,
+                                                    urlStr,
+                                                    refreshedText,
+                                                    buildModifiedResponse(refreshedRes, urlStr, refreshedTagsOnly.text)
+                                                );
+                                            }
+                                            const refreshedStripped = stripAdsFromM3U8(refreshedText);
+                                            if (refreshedStripped.keptCount > 0) {
+                                                info.emptyPlaylistStreak = 0;
+                                                info.lastEmptyPlaylistAt = 0;
+                                                const rsSnap = stripPrefetchLines(refreshedStripped.text);
+                                                setBoundedMap(lastLivePlaylistsByUrl, urlStr, rsSnap, 64);
+                                                if (refreshedRes.url && refreshedRes.url !== urlStr) {
+                                                    setBoundedMap(lastLivePlaylistsByUrl, refreshedRes.url, rsSnap, 64);
+                                                }
+                                                emitStatus({
+                                                    state: 'stripping',
+                                                    strippedCount: refreshedStripped.strippedCount,
+                                                    keptCount: refreshedStripped.keptCount,
+                                                    heldLastLive: false,
+                                                    channel: info.channelName,
+                                                    isHevc: info.hevcDetected
+                                                });
+                                                return buildModifiedResponse(refreshedRes, urlStr, refreshedStripped.text);
+                                            }
+                                            stripped = refreshedStripped;
+                                            targetRes = refreshedRes;
+                                        }
+                                    } catch (_) {}
                                 }
                             }
                             info.emptyPlaylistStreak = (info.emptyPlaylistStreak || 0) + 1;
@@ -1835,7 +1906,7 @@
                         channel: info ? info.channelName : '',
                         isHevc: info ? info.hevcDetected : false
                     });
-                    return buildModifiedResponse(response, urlStr, stripped.text);
+                    return buildModifiedResponse(targetRes, urlStr, stripped.text);
                 } catch (err) {
                     logDebug('Media playlist fail-open:', err && err.message);
                     return response;
